@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.1] - 2026-11-28
+
+### Added
+- **Standard Linux/GNU CLI UX & Voicemail MWI Inspector (`bmsip-cli`):**
+  - Added `bmsip-cli mwi` subcommand (`--mode auto|solicited|unsolicited`, `--mwi-target <sip_uri>`, `--wait-ms <ms>`, `--watch`, `--json`) to inspect or stream RFC 3842 / RFC 6665 voicemail counts via `NullAudioPort`, plus `bmsip-cli listen --mwi <off|unsolicited|solicited|auto>`.
+  - Added per-subcommand `-h` / `--help` and `help <subcommand>`, GNU `--flag=value` syntax, short aliases (`-s`, `-u`, `-p`, `-t`, `-c`, `-d`), `-v` / `--verbose` (`stderr`) and `-q` / `--quiet` (`stdout`) verbosity controls, `BMSIP_PASSWORD` environment variable fallback, and standard POSIX/GNU exit codes (`0` success, `1` runtime failure, `2` CLI usage error, `130` signal interrupt).
+  - Replaced passive active-call sleeps with an event-driven `pump_active_call` loop and added `SIGINT`/`SIGTERM` handling via `ctrlc` for graceful SIP `BYE`/`CANCEL`, WAV/JSON export flush, and `REGISTER Expires: 0` shutdown on `Ctrl+C`.
+
+### Documentation & Metadata
+- Synchronized `Cargo.toml` workspace/crate metadata (`version = "0.17.1"`, `authors`, `homepage`, `repository`, crate descriptions), `README.md`, `ARCHITECTURE.md`, and `docs/CLI_AND_TESTING.md` to `0.17.1`.
+
 ## [0.17.0] - 2026-11-28
 
 ### Added

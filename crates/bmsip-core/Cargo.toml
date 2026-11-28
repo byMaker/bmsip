@@ -3,7 +3,10 @@ name = "bmsip-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Sans-I/O SIP, SDP, Digest Auth, and RFC 3261 transaction core"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Zero-dependency Sans-I/O SIP/2.0, SDP, Digest Auth, call control, and Voicemail MWI protocol core"
 
 [features]
 default = []

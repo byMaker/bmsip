@@ -8,22 +8,30 @@
 
 Invoke via Docker inside `dev` or build the native Linux release binary (`docker compose exec -T dev cargo build --release` -> `./target/release/bmsip-cli`):
 
+- **Standard Linux / GNU Conventions:**
+  - Every subcommand accepts `-h` / `--help` (`bmsip-cli help <subcommand>` also works) and top-level `-V` / `--version`.
+  - Both `--flag value` and GNU `--flag=value` forms are supported, along with short aliases (`-s`/`--server`, `-u`/`--user`, `-p`/`--password`, `-t`/`--target`, `-c`/`--codec`, `-d`/`--duration-ms`).
+  - Passwords can be supplied via the `BMSIP_PASSWORD` environment variable so secrets stay out of shell history and `ps` arguments.
+  - Global `-v` / `--verbose` prints timestamp-free SIP/RTP/MWI engine events to `stderr`, while `-q` / `--quiet` suppresses informational progress lines on `stdout`.
+  - Pressing `Ctrl+C` (`SIGINT`) or sending `SIGTERM` triggers a graceful shutdown: sends SIP `BYE` / `CANCEL` for any active call, exports `--wav-out` and `--json-report` if configured, sends `REGISTER Expires: 0` (and `SUBSCRIBE Expires: 0`), and exits with `130`.
+  - **Exit codes:** `0` success, `1` SIP/RTP/test runtime failure, `2` CLI usage/syntax error, `130` interrupted by `SIGINT`/`SIGTERM`.
+
 ### 1.1 `call` — Outbound SIP Call
 
 ```bash
 bmsip-cli call \
-  --server <host:port> \
-  --user <username> \
-  --password <password> \
-  --target <sip_or_tel_uri> \
+  -s, --server <host:port> \
+  -u, --user <username> \
+  [-p, --password <password>] \
+  -t, --target <sip_or_tel_uri> \
   [--transport udp|tcp|tls] \
   [--srtp off|optional|sdes] \
   [--tls-ca <path>] \
   [--tls-server-name <hostname>] \
   [--tls-insecure] \
-  [--duration-ms <ms>] \
+  [-d, --duration-ms <ms>] \
   [--tone-hz <hz>] \
-  [--codec opus|g722|pcmu|pcma] \
+  [-c, --codec opus|g722|pcmu|pcma] \
   [--mic-gain <mult>] \
   [--live-audio] \
   [--hold-ms <ms>] \
@@ -32,7 +40,8 @@ bmsip-cli call \
   [--dtmf-mode rfc4733|info] \
   [--wav-in <path>] \
   [--wav-out <path>] \
-  [--json-report <path>]
+  [--json-report <path>] \
+  [-v | -q]
 ```
 
 - `--target <sip_or_tel_uri>`: Accepts `sip:`, `sips:`, or RFC 3966 `tel:` target URIs (`tel:` routes automatically to the configured `--server` registrar).
@@ -56,28 +65,51 @@ bmsip-cli call \
 
 ```bash
 bmsip-cli listen \
-  --server <host:port> \
-  --user <username> \
-  --password <password> \
+  -s, --server <host:port> \
+  -u, --user <username> \
+  [-p, --password <password>] \
   [--transport udp|tcp|tls] \
   [--srtp off|optional|sdes] \
   [--tls-ca <path>] \
   [--tls-server-name <hostname>] \
   [--tls-insecure] \
-  [--duration-ms <ms>] \
-  [--codec opus|g722|pcmu|pcma] \
+  [-d, --duration-ms <ms>] \
+  [-c, --codec opus|g722|pcmu|pcma] \
   [--mic-gain <mult>] \
   [--live-audio] \
+  [--mwi unsolicited|auto|solicited|off] \
   [--wav-out <path>] \
-  [--json-report <path>]
+  [--json-report <path>] \
+  [-v | -q]
 ```
 
-Registers with the registrar, awaits an incoming `INVITE` for up to 60 seconds, replies `180 Ringing` -> `200 OK`, streams bidirectional audio and prints received DTMF digits, then exports DSP metrics and optional WAV/JSON reports.
+Registers with the registrar, awaits an incoming `INVITE` for up to 60 seconds, replies `180 Ringing` -> `200 OK`, streams bidirectional audio and prints received DTMF digits and MWI updates (`--mwi`, defaults to `unsolicited`), then exports DSP metrics and optional WAV/JSON reports.
 
-### 1.3 `analyze` — Standalone WAV DSP Inspector
+### 1.3 `mwi` — Voicemail MWI Inspector & Watcher
 
 ```bash
-bmsip-cli analyze --wav <path> [--tone-hz <hz>]
+bmsip-cli mwi \
+  -s, --server <host:port> \
+  -u, --user <username> \
+  [-p, --password <password>] \
+  [--transport udp|tcp|tls] \
+  [--tls-ca <path>] \
+  [--tls-server-name <hostname>] \
+  [--tls-insecure] \
+  [--mode auto|solicited|unsolicited] \
+  [--mwi-target <sip_uri>] \
+  [--wait-ms <ms>] \
+  [--watch] \
+  [--json] \
+  [-v | -q]
+```
+
+Registers with `NullAudioPort` using RFC 3842 / RFC 6665 `Event: message-summary` (`--mode auto` by default), captures immediate unsolicited `NOTIFY` updates right after `REGISTER` or issues `SUBSCRIBE`, and prints human-readable or `--json` voicemail counts before cleanly unsubscribing and unregistering. Pass `--watch` (with `--wait-ms 0` to wait until `Ctrl+C`) to stream live mailbox updates.
+
+### 1.4 `analyze` — Standalone WAV DSP Inspector
+
+```bash
+bmsip-cli analyze --wav <path> [--tone-hz <hz>] [-v | -q]
 ```
 
 Inspects any mono 16-bit WAV file (`crates/bmsip-cli/src/analyzer.rs`) and reports:
@@ -89,11 +121,11 @@ Inspects any mono 16-bit WAV file (`crates/bmsip-cli/src/analyzer.rs`) and repor
 - RMS & peak amplitude (`dBFS`), DC offset, clipped sample count (`>= 32000`)
 - Detected dominant frequency via Goertzel/DFT + zero-crossing analysis and quadrature SNR (`dB`) vs `--tone-hz` (or speech-to-pause noise floor ratio when `--tone-hz` is omitted)
 
-### 1.4 `selftest` — Single-PBX 7-Scenario Echo Benchmark
+### 1.5 `selftest` — Single-PBX 7-Scenario Echo Benchmark
 
 ```bash
 docker compose exec -T dev cargo run -q -p bmsip-cli -- selftest \
-  --server asterisk:5060 --user 1001 --password secret1001
+  -s asterisk:5060 -u 1001 -p secret1001
 ```
 
 Executes 7 automated calls against extension `601` (`Echo()`):
@@ -108,14 +140,14 @@ Executes 7 automated calls against extension `601` (`Echo()`):
 
 Each case enforces zero mid-stream dropouts, frequency accuracy within 10%, and `SNR >= 12.0 dB`.
 
-### 1.5 `interop` — Unified 3-Server Benchmark
+### 1.6 `interop` — Unified 3-Server Benchmark
 
 ```bash
 docker compose exec -T dev cargo run -q -p bmsip-cli -- interop \
   [--asterisk asterisk:5060] \
   [--freeswitch freeswitch:5060] \
   [--kamailio kamailio:5060] \
-  [--duration-ms 500]
+  [-d, --duration-ms 500]
 ```
 
 Runs 12 live SIP/RTP/DTMF scenarios verifying compatibility across distinct SIP stacks (`Asterisk` PJSIP, `FreeSWITCH` Sofia-SIP, `Kamailio` stateful loose-routing proxy) and passes only when all audio metrics and two-party RFC 4733 DTMF digit `'5'` verification succeed.

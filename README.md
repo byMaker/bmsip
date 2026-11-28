@@ -2,7 +2,7 @@
 
 **bmsip** is a modern, embeddable, cross-platform SIP & RTP telephony library written in Rust from the ground up for **Linux**, **iOS**, and **Android**, complete with a live-audio Linux CLI softphone and an automated multi-server SIP interoperability lab.
 
-- **Current Version:** `0.17.0` ([CHANGELOG.md](./CHANGELOG.md))
+- **Current Version:** `0.17.1` ([CHANGELOG.md](./CHANGELOG.md))
 - **Architecture Specification:** [ARCHITECTURE.md](./ARCHITECTURE.md)
 - **Developer Guides:** [SDK Guide](./docs/SDK_GUIDE.md) · [Codecs & Audio Pipeline](./docs/CODECS_AND_AUDIO.md) · [CLI & Interop Lab](./docs/CLI_AND_TESTING.md)
 - **License:** `AGPL-3.0-only` ([LICENSE](./LICENSE) · [NOTICE](./NOTICE) · commercial licensing: [bymaker.com](https://bymaker.com))
@@ -39,7 +39,7 @@ bmsip/
 │   ├── bmsip-media/    # Safe-Rust RTP/RTCP (compound RR+SDES, DLSR), G.711/G.722/Opus, CodecRegistry plugins, DTMF/CN, jitter buffer, DSP
 │   ├── bmsip-engine/   # Lock-safe SipEngine runtime, UDP/TCP/TLS (rustls) transport, timers, libopus FFI, AudioPort, FlightRecorder
 │   ├── bmsip-ffi/      # Cross-platform BmsipClient (UniFFI bmsip.udl) & C99 ABI (include/bmsip.h)
-│   └── bmsip-cli/      # CLI softphone (`call`, `listen`), DSP WAV `analyze`, PBX `selftest`, and 3-server `interop` suite
+│   └── bmsip-cli/      # CLI softphone (`call`, `listen`, `mwi`), DSP WAV `analyze`, PBX `selftest`, and 3-server `interop` suite
 ├── bindings/
 │   ├── ios/            # Reference Swift AVAudioEngine (VoiceProcessingIO AEC) + CallKit + NWPathMonitor bridge
 │   ├── android/        # Reference Kotlin AudioRecord/AudioTrack + AcousticEchoCanceler + ConnectivityManager bridge
@@ -109,7 +109,7 @@ docker compose exec -T dev cargo run -q -p bmsip-cli -- selftest \
 
 ## Linux CLI Softphone (`bmsip-cli`)
 
-Place a live microphone/speaker SIP call (`PipeWire` / `PulseAudio` / `ALSA` at `48 kHz`) using `opus` (default), wideband `g722`, `pcmu`, or `pcma`:
+Place a live microphone/speaker SIP call (`PipeWire` / `PulseAudio` / `ALSA` at `48 kHz`) using `opus` (default), wideband `g722`, `pcmu`, or `pcma`, or inspect voicemail MWI status. `bmsip-cli` supports per-subcommand `--help`, `--flag=value`, `BMSIP_PASSWORD`, `-v`/`-q`, exit code `2` on usage errors, and graceful `Ctrl+C` SIP `BYE` + `UNREGISTER` shutdown:
 
 ```bash
 # Outbound call to extension 601 (Echo test) over TLS + SDES-SRTP with live mic/headset and DSP summary
@@ -136,6 +136,10 @@ docker compose exec -T dev cargo run -p bmsip-cli -- listen \
   --password secret1002 \
   --codec g722 \
   --live-audio
+
+# Check or watch voicemail MWI counts (RFC 3842 / RFC 6665)
+docker compose exec -T dev cargo run -p bmsip-cli -- mwi \
+  -s asterisk:5060 -u 1001 -p secret1001 --json
 
 # Run standalone DSP quality analysis on any recorded 16-bit mono WAV
 docker compose exec -T dev cargo run -p bmsip-cli -- analyze --wav /tmp/echo_rx.wav

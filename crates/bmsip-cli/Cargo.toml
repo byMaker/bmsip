@@ -3,8 +3,12 @@ name = "bmsip-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Console SIP phone and Linux test harness for bmsip"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Linux CLI SIP softphone, Voicemail MWI inspector, DSP WAV analyzer, and multi-PBX interop runner"
 
 [dependencies]
 bmsip-engine = { path = "../bmsip-engine" }
+ctrlc = { version = "3.4", features = ["termination"] }
 

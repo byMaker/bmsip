@@ -3,7 +3,10 @@ name = "bmsip-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Lock-safe SIP runtime connecting bmsip-core and bmsip-media with OS I/O"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Lock-safe multi-instance SIP/RTP runtime over UDP/TCP/TLS with libopus, mobile lifecycle, and flight recorder"
 
 [features]
 default = []

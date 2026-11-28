@@ -3,7 +3,10 @@ name = "bmsip-ffi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Cross-platform FFI facade (iOS, Android, Linux) for bmsip"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Cross-platform UniFFI (Swift/Kotlin) and C99 ABI facade for bmsip"
 
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]

@@ -3,7 +3,10 @@ name = "bmsip-media"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Hardware-independent RTP/RTCP, jitter buffer, and codec layer"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Safe-Rust RTP/RTCP, SDES-SRTP, DTMF/CN, adaptive jitter buffer, and G.711/G.722/Opus codec pipeline"
 
 [dependencies]
 bmsip-core = { path = "../bmsip-core" }
