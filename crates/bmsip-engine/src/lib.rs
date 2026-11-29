@@ -1,4 +1,8 @@
 #![deny(unsafe_code)]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/byMaker/bmsip/master/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/byMaker/bmsip/master/assets/logo.svg"
+)]
 
 //! MODULE_CONTRACT: Deadlock-free multi-instance SIP runtime engine (`SipEngine`) wiring `bmsip-core` and `bmsip-media` to OS UDP/TCP/TLS (`rustls`) sockets, RFC 4568 SDES-SRTP, monotonic timers, `AudioPort`, `LibOpusCodec`, and `FlightRecorder`.
 //! INVARIANTS: `unsafe` code restricted strictly to `opus_native`; zero global singletons or `static mut`; zero synchronous user callbacks invoked while holding mutexes; all host interaction goes through non-blocking `EngineCommand`/`EngineEvent` queues.

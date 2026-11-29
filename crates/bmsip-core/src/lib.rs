@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/byMaker/bmsip/master/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/byMaker/bmsip/master/assets/logo.svg"
+)]
 
 //! MODULE_CONTRACT: Dependency-free Sans-I/O SIP/SDP/Digest/Transaction protocol core (`bmsip-core`).
 //! INVARIANTS: `#![forbid(unsafe_code)]`; empty `[dependencies]`; zero `std::net`, `std::thread`, `std::fs`, `Instant::now()`, `SystemTime::now()`, or async runtimes; no `.unwrap()`/`.expect()` outside tests.

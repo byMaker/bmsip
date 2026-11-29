@@ -97,7 +97,7 @@ pub trait AudioCodecPlugin: Send + fmt::Debug {
     /// Decodes one RTP payload into a 20 ms mono PCM frame at `descriptor().pcm_sample_rate_hz`.
     fn decode_native_20ms(&mut self, payload: &[u8]) -> Result<Vec<i16>, MediaError>;
 
-    /// Encodes a 20 ms PCM frame from any supported [`AudioPort`] sample rate (`8`/`16`/`48` kHz).
+    /// Encodes a 20 ms PCM frame from any supported `AudioPort` sample rate (`8`/`16`/`48` kHz).
     fn encode_20ms(&mut self, pcm: &[i16]) -> Result<Vec<u8>, MediaError> {
         let native_len = self.descriptor().native_frame_samples_20ms();
         if pcm.len() == native_len {
@@ -186,7 +186,7 @@ impl AudioCodecPlugin for G711CodecPlugin {
     }
 }
 
-/// Adapter exposing any [`OpusCodecBackend`] (native `LibOpusCodec` or [`BuiltInOpusCodec`]) as an [`AudioCodecPlugin`].
+/// Adapter exposing any [`OpusCodecBackend`] (such as native `LibOpusCodec`) as an [`AudioCodecPlugin`].
 #[derive(Debug)]
 pub struct OpusPluginAdapter {
     backend: Box<dyn OpusCodecBackend>,

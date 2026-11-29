@@ -1,3 +1,8 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/byMaker/bmsip/master/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/byMaker/bmsip/master/assets/logo.svg"
+)]
+
 //! MODULE_CONTRACT: Cross-platform FFI facade (`bmsip-ffi`) exposing UniFFI-compatible safe Rust SDK (`client`) and C99 ABI (`c_api`).
 //! INVARIANTS: `client` enforces `#![forbid(unsafe_code)]`; `c_api` isolates raw pointer validation with explicit null checks and panic-free boundaries.
 //! RFC_REFS: RFC 3261, RFC 3550, RFC 4733, RFC 7587.

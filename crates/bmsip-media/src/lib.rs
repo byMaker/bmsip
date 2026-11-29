@@ -1,4 +1,8 @@
 #![forbid(unsafe_code)]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/byMaker/bmsip/master/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/byMaker/bmsip/master/assets/logo.svg"
+)]
 
 //! MODULE_CONTRACT: Hardware-agnostic RTP/RTCP, RFC 3711 SRTP/SRTCP, G.711/G.722/Opus codecs, RFC 4733 DTMF, RFC 3389 Comfort Noise, adaptive jitter buffer, and in-memory WAV pipeline (`bmsip-media`).
 //! INVARIANTS: `#![forbid(unsafe_code)]`; zero OS audio device APIs (ALSA, PipeWire, CoreAudio, Oboe); zero `std::net`, `std::thread`, `std::fs`, `Instant::now()`, or `SystemTime::now()`; no `.unwrap()`/`.expect()` outside tests.

@@ -1,6 +1,10 @@
+<img src="./assets/logo.svg" width="84" height="84" align="left" alt="bmsip logo" />
+
 # bmsip
 
 **bmsip** is a modern, embeddable, cross-platform SIP & RTP telephony library written in Rust from the ground up for **Linux**, **iOS**, and **Android**, complete with a live-audio Linux CLI softphone and an automated multi-server SIP interoperability lab.
+
+<br clear="left" />
 
 - **Current Version:** `0.17.1` ([CHANGELOG.md](./CHANGELOG.md))
 - **Architecture Specification:** [ARCHITECTURE.md](./ARCHITECTURE.md)
@@ -34,6 +38,7 @@ Legacy C/C++ SIP stacks often suffer from hidden global state, callback re-entra
 
 ```text
 bmsip/
+├── assets/             # Brand mark (logo.svg), 512x512 avatar (logo-512.png), and 1280x640 social preview
 ├── crates/
 │   ├── bmsip-core/     # Sans-I/O SIP/2.0 (sip:/sips:/tel:), SDP (RFC 4566/3264), MD5/SHA-256 Digest Auth, RFC 3261/6026/4028 FSMs
 │   ├── bmsip-media/    # Safe-Rust RTP/RTCP (compound RR+SDES, DLSR), G.711/G.722/Opus, CodecRegistry plugins, DTMF/CN, jitter buffer, DSP
