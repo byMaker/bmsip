@@ -1,12 +1,12 @@
 //! MODULE_CONTRACT: Non-blocking `EngineConfig`, `EngineCommand`, and `EngineEvent` contracts for [`crate::SipEngine`].
 //! INVARIANTS: All variants are `Send`; host communication uses asynchronous message passing without callbacks under mutexes.
-//! RFC_REFS: RFC 3261, RFC 4733, RFC 5626.
+//! RFC_REFS: RFC 3261, RFC 3891, RFC 4235, RFC 4733, RFC 5359, RFC 5626.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use bmsip_core::dialog::{RegistrationState, UaConfig};
-use bmsip_core::sip::SipUri;
+use bmsip_core::sip::{BlfStatus, ReplacesHeader, SipUri};
 use bmsip_media::{AudioCodecFactory, CodecRegistry, DtmfDigit};
 
 use crate::tls::TlsConfig;
@@ -87,6 +87,11 @@ pub enum EngineCommand {
     Dial {
         target_uri: SipUri,
     },
+    /// Places an outbound `INVITE` carrying a `Replaces` header (RFC 3891 / RFC 5359 directed call pickup).
+    DialWithReplaces {
+        target_uri: SipUri,
+        replaces: ReplacesHeader,
+    },
     Ring {
         call_id: String,
     },
@@ -136,6 +141,10 @@ pub enum EngineCommand {
     },
     /// Triggers an immediate RFC 6665 `SUBSCRIBE` refresh for `Event: message-summary` when enabled.
     RefreshVoicemail,
+    /// Replaces the active set of RFC 4235 BLF (`Event: dialog`) peer URIs to monitor.
+    SetBlfTargets {
+        targets: Vec<SipUri>,
+    },
     Shutdown,
 }
 
@@ -150,6 +159,13 @@ pub enum EngineEvent {
         old_messages: u32,
         urgent_new: u32,
         urgent_old: u32,
+    },
+    BlfUpdated {
+        target_uri: String,
+        status: BlfStatus,
+        remote_uri: Option<String>,
+        remote_display: Option<String>,
+        pickup_replaces: Option<ReplacesHeader>,
     },
     OutboundCallStarted {
         call_id: String,

@@ -799,6 +799,31 @@ impl WorkerCtx {
                         urgent_old,
                     });
                 }
+                UaEvent::BlfUpdated {
+                    target,
+                    status,
+                    remote_uri,
+                    remote_display,
+                    pickup_replaces,
+                } => {
+                    let target_uri = target.to_string();
+                    self.recorder.record(
+                        now,
+                        TelemetryCategory::SipRx,
+                        None,
+                        format!(
+                            "BLF updated target={target_uri} status={status} remote={}",
+                            remote_uri.as_deref().unwrap_or("-")
+                        ),
+                    );
+                    self.push_event(EngineEvent::BlfUpdated {
+                        target_uri,
+                        status,
+                        remote_uri,
+                        remote_display,
+                        pickup_replaces,
+                    });
+                }
                 UaEvent::IncomingCall {
                     call_id, from, to, ..
                 } => {
@@ -1344,6 +1369,45 @@ impl WorkerCtx {
         });
     }
 
+    fn start_outbound_dial(
+        &mut self,
+        target_uri: SipUri,
+        replaces: Option<bmsip_core::sip::ReplacesHeader>,
+        now: Instant,
+    ) {
+        match bind_rtp_socket(self.bind_ip, self.local_sip_addr.ip()) {
+            Ok((rtp_sock, rtcp_sock, rtp_port)) => {
+                let res = match replaces {
+                    Some(rep) => self
+                        .ua
+                        .dial_with_replaces(target_uri.clone(), rep, rtp_port, now),
+                    None => self.ua.dial(target_uri.clone(), rtp_port, now),
+                };
+                match res {
+                    Ok(call_id) => {
+                        self.pending_rtp_sockets
+                            .insert(call_id.clone(), (rtp_sock, rtcp_sock));
+                        self.recorder.begin_call(&call_id, "outbound");
+                        self.recorder.record(
+                            now,
+                            TelemetryCategory::DialogFsm,
+                            Some(&call_id),
+                            format!("dial target={target_uri} local_rtp_port={rtp_port}"),
+                        );
+                        self.push_event(EngineEvent::OutboundCallStarted { call_id });
+                    }
+                    Err(err) => self.emit_cmd_error("dial", err),
+                }
+            }
+            Err(err) => {
+                let msg = format!("RTP bind failed: {err}");
+                self.recorder
+                    .record(now, TelemetryCategory::Warning, None, msg.clone());
+                self.push_event(EngineEvent::Warning(msg));
+            }
+        }
+    }
+
     fn handle_command(&mut self, cmd: EngineCommand, now: Instant) -> bool {
         match cmd {
             EngineCommand::Register => {
@@ -1357,31 +1421,13 @@ impl WorkerCtx {
                 }
             }
             EngineCommand::Dial { target_uri } => {
-                match bind_rtp_socket(self.bind_ip, self.local_sip_addr.ip()) {
-                    Ok((rtp_sock, rtcp_sock, rtp_port)) => {
-                        match self.ua.dial(target_uri.clone(), rtp_port, now) {
-                            Ok(call_id) => {
-                                self.pending_rtp_sockets
-                                    .insert(call_id.clone(), (rtp_sock, rtcp_sock));
-                                self.recorder.begin_call(&call_id, "outbound");
-                                self.recorder.record(
-                                    now,
-                                    TelemetryCategory::DialogFsm,
-                                    Some(&call_id),
-                                    format!("dial target={target_uri} local_rtp_port={rtp_port}"),
-                                );
-                                self.push_event(EngineEvent::OutboundCallStarted { call_id });
-                            }
-                            Err(err) => self.emit_cmd_error("dial", err),
-                        }
-                    }
-                    Err(err) => {
-                        let msg = format!("RTP bind failed: {err}");
-                        self.recorder
-                            .record(now, TelemetryCategory::Warning, None, msg.clone());
-                        self.push_event(EngineEvent::Warning(msg));
-                    }
-                }
+                self.start_outbound_dial(target_uri, None, now);
+            }
+            EngineCommand::DialWithReplaces {
+                target_uri,
+                replaces,
+            } => {
+                self.start_outbound_dial(target_uri, Some(replaces), now);
             }
             EngineCommand::Ring { call_id } => {
                 if let Err(err) = self.ua.ring(&call_id, now) {
@@ -1673,6 +1719,17 @@ impl WorkerCtx {
             EngineCommand::RefreshVoicemail => {
                 if let Err(err) = self.ua.refresh_mwi(now) {
                     self.emit_cmd_error("refresh_voicemail", err);
+                }
+            }
+            EngineCommand::SetBlfTargets { targets } => {
+                self.recorder.record(
+                    now,
+                    TelemetryCategory::DialogFsm,
+                    None,
+                    format!("set BLF targets count={}", targets.len()),
+                );
+                if let Err(err) = self.ua.set_blf_targets(targets, now) {
+                    self.emit_cmd_error("set_blf_targets", err);
                 }
             }
             EngineCommand::Shutdown => {

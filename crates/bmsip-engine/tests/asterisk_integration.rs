@@ -3556,3 +3556,227 @@ fn udp_engine_mwi_subscribe_and_notify_emits_voicemail_updated() {
 
     eng.shutdown().unwrap();
 }
+
+#[test]
+fn live_asterisk_blf_dialog_subscription_and_directed_pickup() {
+    let _guard = ASTERISK_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let asterisk_addr = resolve_asterisk();
+    let local_ip = discover_local_ip(asterisk_addr);
+    let registrar_uri = SipUri::parse(&format!("sip:{asterisk_addr}")).unwrap();
+
+    let spawn_user = |ext: &str, pw: &str| {
+        let ua_cfg = UaConfig::new(
+            ext,
+            pw,
+            asterisk_addr.ip().to_string(),
+            registrar_uri.clone(),
+            local_ip.to_string(),
+            0,
+        );
+        let eng_cfg =
+            EngineConfig::new(ua_cfg, asterisk_addr, local_ip, 0).with_udp_keepalive_secs(0);
+        let (port, _) = WavAudioPort::new(WavPcm16::new(8_000, vec![0; 160]), false);
+        let eng = SipEngine::spawn(eng_cfg, Box::new(port)).expect("spawn engine");
+        eng.send_command(EngineCommand::Register).unwrap();
+        assert!(wait_for_engine_event(&eng, Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                EngineEvent::RegistrationChanged(RegistrationState::Registered { .. })
+            )
+        })
+        .is_some());
+        eng
+    };
+
+    // Register 1002 first so Asterisk marks hint 1002@from-internal as Idle before subscription.
+    let eng_1002 = spawn_user("1002", "secret1002");
+    let eng_1001 = spawn_user("1001", "secret1001");
+    let eng_1003 = spawn_user("1003", "secret1003");
+
+    let target_1002 = SipUri::parse(&format!("sip:1002@{asterisk_addr}")).unwrap();
+    eng_1001
+        .send_command(EngineCommand::SetBlfTargets {
+            targets: vec![target_1002.clone()],
+        })
+        .unwrap();
+
+    assert!(
+        wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
+            e,
+            EngineEvent::BlfUpdated {
+                status: bmsip_engine::BlfStatus::Idle,
+                ..
+            }
+        ))
+        .is_some(),
+        "expected initial BLF Idle NOTIFY for 1002"
+    );
+
+    // Phase 1: 1003 calls 1002 -> 1002 rings -> 1001 sees Ringing BLF -> 1001 picks up via **1002.
+    eng_1003
+        .send_command(EngineCommand::Dial {
+            target_uri: target_1002.clone(),
+        })
+        .unwrap();
+    let call_1002_ringing = match wait_for_engine_event(&eng_1002, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::IncomingCall { .. })
+    })
+    .expect("1002 IncomingCall")
+    {
+        EngineEvent::IncomingCall { call_id, .. } => call_id,
+        _ => unreachable!(),
+    };
+    eng_1002
+        .send_command(EngineCommand::Ring {
+            call_id: call_1002_ringing,
+        })
+        .unwrap();
+
+    assert!(
+        wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
+            e,
+            EngineEvent::BlfUpdated {
+                status: bmsip_engine::BlfStatus::Ringing,
+                ..
+            }
+        ))
+        .is_some(),
+        "expected BLF Ringing NOTIFY while 1002 rings"
+    );
+
+    let pickup_uri = SipUri::parse(&format!("sip:**1002@{asterisk_addr}")).unwrap();
+    eng_1001
+        .send_command(EngineCommand::Dial {
+            target_uri: pickup_uri,
+        })
+        .unwrap();
+    let pickup_cid_1001 = match wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::OutboundCallStarted { .. })
+    })
+    .expect("1001 OutboundCallStarted")
+    {
+        EngineEvent::OutboundCallStarted { call_id } => call_id,
+        _ => unreachable!(),
+    };
+
+    assert!(
+        wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
+            e,
+            EngineEvent::CallEstablished { .. }
+        ))
+        .is_some(),
+        "expected 1001 directed pickup CallEstablished"
+    );
+    assert!(
+        wait_for_engine_event(&eng_1003, Duration::from_secs(5), |e| matches!(
+            e,
+            EngineEvent::CallEstablished { .. }
+        ))
+        .is_some(),
+        "expected 1003 CallEstablished after directed pickup"
+    );
+    assert!(
+        wait_for_engine_event(&eng_1002, Duration::from_secs(5), |e| matches!(
+            e,
+            EngineEvent::CallTerminated { .. }
+        ))
+        .is_some(),
+        "expected 1002 ringing leg terminated after directed pickup"
+    );
+    assert!(
+        wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
+            e,
+            EngineEvent::BlfUpdated {
+                status: bmsip_engine::BlfStatus::Idle,
+                ..
+            }
+        ))
+        .is_some(),
+        "expected BLF return to Idle after directed pickup moved call off 1002"
+    );
+
+    eng_1001
+        .send_command(EngineCommand::Hangup {
+            call_id: pickup_cid_1001,
+        })
+        .unwrap();
+    let _ = wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::CallTerminated { .. })
+    });
+    let _ = wait_for_engine_event(&eng_1003, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::CallTerminated { .. })
+    });
+
+    // Phase 2: 1003 calls 1002 again and 1002 answers -> 1001 sees Busy -> hangup -> Idle.
+    eng_1003
+        .send_command(EngineCommand::Dial {
+            target_uri: target_1002,
+        })
+        .unwrap();
+    let call_1002_ans = match wait_for_engine_event(&eng_1002, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::IncomingCall { .. })
+    })
+    .expect("1002 IncomingCall phase 2")
+    {
+        EngineEvent::IncomingCall { call_id, .. } => call_id,
+        _ => unreachable!(),
+    };
+    eng_1002
+        .send_command(EngineCommand::Ring {
+            call_id: call_1002_ans.clone(),
+        })
+        .unwrap();
+    eng_1002
+        .send_command(EngineCommand::Answer {
+            call_id: call_1002_ans.clone(),
+        })
+        .unwrap();
+
+    assert!(
+        wait_for_engine_event(&eng_1003, Duration::from_secs(5), |e| {
+            matches!(e, EngineEvent::CallEstablished { .. })
+        })
+        .is_some()
+    );
+    assert!(
+        wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
+            e,
+            EngineEvent::BlfUpdated {
+                status: bmsip_engine::BlfStatus::Busy,
+                ..
+            }
+        ))
+        .is_some(),
+        "expected BLF Busy NOTIFY while 1002 is on an active call"
+    );
+
+    eng_1002
+        .send_command(EngineCommand::Hangup {
+            call_id: call_1002_ans,
+        })
+        .unwrap();
+    let _ = wait_for_engine_event(&eng_1002, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::CallTerminated { .. })
+    });
+    let _ = wait_for_engine_event(&eng_1003, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::CallTerminated { .. })
+    });
+
+    assert!(
+        wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
+            e,
+            EngineEvent::BlfUpdated {
+                status: bmsip_engine::BlfStatus::Idle,
+                ..
+            }
+        ))
+        .is_some(),
+        "expected BLF Idle NOTIFY after 1002 hangs up"
+    );
+
+    let _ = eng_1001.shutdown();
+    let _ = eng_1002.shutdown();
+    let _ = eng_1003.shutdown();
+}

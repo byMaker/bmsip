@@ -34,7 +34,10 @@ fn udl_schema_matches_rust_sdk_surface() {
         "audio_sample_rate_hz()",
         "register_account()",
         "unregister_account()",
+        "refresh_voicemail()",
+        "set_blf_targets(sequence<string> target_uris)",
         "dial(string target_uri)",
+        "dial_with_replaces(",
         "ring(string call_id)",
         "ring_early_media(string call_id)",
         "answer(string call_id)",
@@ -61,6 +64,8 @@ fn udl_schema_matches_rust_sdk_surface() {
 
     let kinds = [
         FfiEventKind::RegistrationChanged,
+        FfiEventKind::VoicemailUpdated,
+        FfiEventKind::BlfUpdated,
         FfiEventKind::OutboundCallStarted,
         FfiEventKind::IncomingCall,
         FfiEventKind::CallRinging,

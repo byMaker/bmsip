@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "bmsip-cli"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "bmsip-engine",
  "ctrlc",
@@ -33,11 +33,11 @@ dependencies = [
 
 [[package]]
 name = "bmsip-core"
-version = "0.17.1"
+version = "0.18.0"
 
 [[package]]
 name = "bmsip-engine"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "bmsip-core",
  "bmsip-media",
@@ -50,14 +50,14 @@ dependencies = [
 
 [[package]]
 name = "bmsip-ffi"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "bmsip-engine",
 ]
 
 [[package]]
 name = "bmsip-media"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "bmsip-core",
 ]

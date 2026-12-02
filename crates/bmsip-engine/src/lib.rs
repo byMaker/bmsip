@@ -24,6 +24,7 @@ pub use audio::{
     PCM_FRAME_SAMPLES_16KHZ_20MS, PCM_FRAME_SAMPLES_48KHZ_20MS, PCM_FRAME_SAMPLES_8KHZ_20MS,
 };
 pub use bmsip_core;
+pub use bmsip_core::sip::BlfStatus;
 pub use bmsip_media;
 pub use command::{EngineCommand, EngineConfig, EngineEvent, DEFAULT_UDP_KEEPALIVE_SECS};
 pub use engine::{EngineEventReceiver, SipEngine};

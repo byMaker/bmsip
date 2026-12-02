@@ -316,6 +316,39 @@ pub unsafe extern "C" fn bmsip_client_refresh_voicemail(client: *const BmsipClie
     })
 }
 
+/// Replaces watched RFC 4235 BLF peer URIs given as a comma-separated list (`""`/empty clears, `0` on success, `-1` on error).
+///
+/// # Safety
+/// `client` must be valid and `comma_separated_uris` may be null (clears) or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn bmsip_client_set_blf_targets(
+    client: *const BmsipClientHandle,
+    comma_separated_uris: *const c_char,
+) -> i32 {
+    ffi_guard_i32(|| {
+        let Some(c) = (unsafe { client_ref(client) }) else {
+            return -1;
+        };
+        let list = if comma_separated_uris.is_null() {
+            Vec::new()
+        } else {
+            let Some(raw) = (unsafe { cstr_to_string(comma_separated_uris) }) else {
+                return -1;
+            };
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        if c.set_blf_targets(list).is_ok() {
+            0
+        } else {
+            -1
+        }
+    })
+}
+
 /// Dials a target SIP URI (`0` on success, `-1` on error).
 ///
 /// # Safety
@@ -332,6 +365,39 @@ pub unsafe extern "C" fn bmsip_client_dial(
             return -1;
         };
         if c.dial(uri).is_ok() {
+            0
+        } else {
+            -1
+        }
+    })
+}
+
+/// Places an outbound INVITE carrying a `Replaces` header for directed call pickup (`0` on success, `-1` on error).
+///
+/// # Safety
+/// All pointers must be valid null-terminated UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn bmsip_client_dial_with_replaces(
+    client: *const BmsipClientHandle,
+    target_uri: *const c_char,
+    call_id: *const c_char,
+    to_tag: *const c_char,
+    from_tag: *const c_char,
+    early_only: i32,
+) -> i32 {
+    ffi_guard_i32(|| {
+        let (Some(c), Some(uri), Some(cid), Some(tt), Some(ft)) = (
+            unsafe { client_ref(client) },
+            unsafe { cstr_to_string(target_uri) },
+            unsafe { cstr_to_string(call_id) },
+            unsafe { cstr_to_string(to_tag) },
+            unsafe { cstr_to_string(from_tag) },
+        ) else {
+            return -1;
+        };
+        if c.dial_with_replaces(uri, cid, tt, ft, early_only != 0)
+            .is_ok()
+        {
             0
         } else {
             -1
@@ -868,10 +934,18 @@ mod tests {
         };
         assert!(!handle.is_null());
 
+        let blf_list = CString::new("sip:1002@127.0.0.1, sip:1003@127.0.0.1").unwrap();
+        // SAFETY: `handle` is live and `blf_list` is a valid C string.
+        unsafe {
+            assert_eq!(bmsip_client_set_blf_targets(handle, blf_list.as_ptr()), 0);
+            assert_eq!(bmsip_client_set_blf_targets(handle, ptr::null()), 0);
+        }
+
         // SAFETY: `handle` is live; shut down inner client while handle stays allocated to test C-API errors.
         unsafe {
             (&*handle).inner.shutdown();
             assert_eq!(bmsip_client_register(handle), -1);
+            assert_eq!(bmsip_client_set_blf_targets(handle, blf_list.as_ptr()), -1);
             assert_eq!(bmsip_client_request_telemetry(handle, ptr::null()), -1);
             let mut pcm = [0i16; 160];
             assert_eq!(bmsip_client_pop_pcm(handle, pcm.as_mut_ptr(), 160), 0);

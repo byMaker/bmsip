@@ -1,13 +1,19 @@
-//! MODULE_CONTRACT: SIP/2.0 wire-format model (methods, URIs, typed/raw headers, MWI payloads, requests, responses, stream framing).
+//! MODULE_CONTRACT: SIP/2.0 wire-format model (methods, URIs, typed/raw headers, MWI & RFC 4235 dialog-info payloads, requests, responses, stream framing).
 //! INVARIANTS: Case-insensitive header lookup, compact header normalization, CRLF header folding/unfolding, panic-free parsing.
-//! RFC_REFS: RFC 3261 Sections 7, 18, 19, 20; RFC 3262; RFC 3323; RFC 3325; RFC 3326; RFC 3581; RFC 3842; RFC 3891; RFC 4028; RFC 5626; RFC 5922.
+//! RFC_REFS: RFC 3261 Sections 7, 18, 19, 20; RFC 3262; RFC 3323; RFC 3325; RFC 3326; RFC 3581; RFC 3842; RFC 3891; RFC 4028; RFC 4235; RFC 5359 Section 2.16; RFC 5626; RFC 5922.
 
+pub mod dialog_info;
 pub mod framer;
 pub mod headers;
 pub mod message;
 pub mod method;
 pub mod mwi;
 pub mod uri;
+
+pub use dialog_info::{
+    BlfDialogEntry, BlfDialogState, BlfDirection, BlfStatus, DialogInfoDocument, DialogInfoState,
+    BLF_CONTENT_TYPE, BLF_EVENT_PACKAGE, MAX_DIALOG_ENTRIES, MAX_DIALOG_INFO_BYTES,
+};
 
 pub use framer::{
     SipStreamFramer, SipTransport, StreamFrame, StreamWriteQueue, MAX_SIP_STREAM_BUFFER,

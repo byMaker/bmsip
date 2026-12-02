@@ -64,7 +64,19 @@ uint32_t bmsip_client_audio_sample_rate_hz(const BmsipClientHandle *client);
 int32_t bmsip_client_register(const BmsipClientHandle *client);
 int32_t bmsip_client_unregister(const BmsipClientHandle *client);
 int32_t bmsip_client_refresh_voicemail(const BmsipClientHandle *client);
+int32_t bmsip_client_set_blf_targets(
+    const BmsipClientHandle *client,
+    const char *comma_separated_uris
+);
 int32_t bmsip_client_dial(const BmsipClientHandle *client, const char *target_uri);
+int32_t bmsip_client_dial_with_replaces(
+    const BmsipClientHandle *client,
+    const char *target_uri,
+    const char *call_id,
+    const char *to_tag,
+    const char *from_tag,
+    int32_t early_only
+);
 int32_t bmsip_client_ring(const BmsipClientHandle *client, const char *call_id);
 int32_t bmsip_client_ring_early_media(const BmsipClientHandle *client, const char *call_id);
 int32_t bmsip_client_answer(const BmsipClientHandle *client, const char *call_id);

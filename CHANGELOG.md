@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-02
+
+### Added
+- **Busy Lamp Field (BLF, RFC 4235) & Directed Call Pickup (`bmsip-core`, `bmsip-engine`, `bmsip-ffi`, `bmsip-cli`):**
+  - Added zero-dependency `bmsip_core::sip::dialog_info` parser (`DialogInfoDocument`, `BlfDialogEntry`, `BlfStatus`, `BlfDialogState`, `BlfDirection`, `DialogInfoState`, `BLF_EVENT_PACKAGE`, `BLF_CONTENT_TYPE`) with bounded `32 KiB` / `32`-entry decoding and `BlfDialogEntry::pickup_replaces()` (`RFC 5359 §2.16` / `RFC 3891` `Replaces` with `;early-only`).
+  - Added multi-target `Event: dialog` subscription management to `UserAgent` (`UserAgent::set_blf_targets`, `MAX_BLF_TARGETS = 64`, `UaEvent::BlfUpdated`), advertising `dialog` in `Allow-Events`, handling `401`/`407` Digest challenges, `423 Min-Expires`, forked early `NOTIFY` delivery, `full`/`partial` dialog reconciliation, `80%` refresh deadlines, and clean `Expires: 0` teardown on target removal, unregister, or network handover.
+  - Added `EngineCommand::{SetBlfTargets, DialWithReplaces}`, `EngineEvent::BlfUpdated`, and `bmsip_engine::BlfStatus` re-export with Flight Recorder telemetry.
+  - Exposed `set_blf_targets` / `bmsip_client_set_blf_targets`, `dial_with_replaces` / `bmsip_client_dial_with_replaces`, and `FfiEventKind::BlfUpdated` across UniFFI [`bmsip.udl`](crates/bmsip-ffi/src/bmsip.udl) and C99 [`bmsip.h`](crates/bmsip-ffi/include/bmsip.h), plus BLF event logging in `bmsip-cli` and Asterisk PJSIP hint + `Pickup()` (`**100[1-4]`) integration coverage in [`asterisk_integration.rs`](crates/bmsip-engine/tests/asterisk_integration.rs).
+
+### Documentation
+- Synchronized `Cargo.toml`, `CHANGELOG.md`, `README.md`, `ARCHITECTURE.md`, `docs/SDK_GUIDE.md`, and `docs/CLI_AND_TESTING.md` to `0.18.0`.
+
 ## [0.17.1] - 2026-11-28
 
 ### Added

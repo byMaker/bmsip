@@ -1154,6 +1154,20 @@ fn log_engine_event(ev: &EngineEvent) {
                 message_account.as_deref().unwrap_or("-")
             );
         }
+        EngineEvent::BlfUpdated {
+            target_uri,
+            status,
+            remote_uri,
+            remote_display,
+            pickup_replaces,
+        } => {
+            eprintln!(
+                "[bmsip] blf: target={target_uri} status={status} remote={} display={} replaces={}",
+                remote_uri.as_deref().unwrap_or("-"),
+                remote_display.as_deref().unwrap_or("-"),
+                pickup_replaces.is_some()
+            );
+        }
         EngineEvent::OutboundCallStarted { call_id } => {
             eprintln!("[bmsip] call started: {call_id}");
         }

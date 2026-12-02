@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bmsip_engine::bmsip_core::dialog::{RegistrationState, UaConfig};
 use bmsip_engine::bmsip_core::sdp::{RtpCodec, SrtpMode};
-use bmsip_engine::bmsip_core::sip::{SipTransport, SipUri};
+use bmsip_engine::bmsip_core::sip::{ReplacesHeader, SipTransport, SipUri};
 use bmsip_engine::bmsip_media::DtmfDigit;
 use bmsip_engine::{
     EngineCommand, EngineConfig, EngineEvent, EngineEventReceiver, PcmAudioHandle,
@@ -110,6 +110,7 @@ pub struct FfiConfig {
 pub enum FfiEventKind {
     RegistrationChanged,
     VoicemailUpdated,
+    BlfUpdated,
     OutboundCallStarted,
     IncomingCall,
     CallRinging,
@@ -135,6 +136,7 @@ impl FfiEventKind {
         match self {
             Self::RegistrationChanged => "RegistrationChanged",
             Self::VoicemailUpdated => "VoicemailUpdated",
+            Self::BlfUpdated => "BlfUpdated",
             Self::OutboundCallStarted => "OutboundCallStarted",
             Self::IncomingCall => "IncomingCall",
             Self::CallRinging => "CallRinging",
@@ -354,10 +356,46 @@ impl BmsipClient {
         self.send(EngineCommand::RefreshVoicemail)
     }
 
+    pub fn set_blf_targets(&self, target_uris: Vec<String>) -> Result<(), FfiError> {
+        let mut targets = Vec::with_capacity(target_uris.len());
+        for raw in target_uris {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let uri =
+                SipUri::parse(trimmed).map_err(|e| FfiError::InvalidArgument(e.to_string()))?;
+            targets.push(uri);
+        }
+        self.send(EngineCommand::SetBlfTargets { targets })
+    }
+
     pub fn dial(&self, target_uri: String) -> Result<(), FfiError> {
         let uri =
             SipUri::parse(&target_uri).map_err(|e| FfiError::InvalidArgument(e.to_string()))?;
         self.send(EngineCommand::Dial { target_uri: uri })
+    }
+
+    pub fn dial_with_replaces(
+        &self,
+        target_uri: String,
+        call_id: String,
+        to_tag: String,
+        from_tag: String,
+        early_only: bool,
+    ) -> Result<(), FfiError> {
+        let uri =
+            SipUri::parse(&target_uri).map_err(|e| FfiError::InvalidArgument(e.to_string()))?;
+        if call_id.trim().is_empty() || to_tag.trim().is_empty() || from_tag.trim().is_empty() {
+            return Err(FfiError::InvalidArgument(
+                "Replaces call_id, to_tag, and from_tag must be non-empty".to_string(),
+            ));
+        }
+        let replaces = ReplacesHeader::new(call_id, to_tag, from_tag).with_early_only(early_only);
+        self.send(EngineCommand::DialWithReplaces {
+            target_uri: uri,
+            replaces,
+        })
     }
 
     pub fn ring(&self, call_id: String) -> Result<(), FfiError> {
@@ -570,6 +608,19 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
                 black_box_json: None,
             }
         }
+        EngineEvent::BlfUpdated {
+            target_uri,
+            status,
+            remote_uri,
+            remote_display: _,
+            pickup_replaces: _,
+        } => FfiEvent {
+            kind: FfiEventKind::BlfUpdated,
+            call_id: remote_uri,
+            detail: Some(format!("{target_uri}|{}", status.as_str())),
+            status_code: None,
+            black_box_json: None,
+        },
         EngineEvent::OutboundCallStarted { call_id } => FfiEvent {
             kind: FfiEventKind::OutboundCallStarted,
             call_id: Some(call_id),

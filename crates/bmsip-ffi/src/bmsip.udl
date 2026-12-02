@@ -32,6 +32,7 @@ dictionary FfiConfig {
 enum FfiEventKind {
     "RegistrationChanged",
     "VoicemailUpdated",
+    "BlfUpdated",
     "OutboundCallStarted",
     "IncomingCall",
     "CallRinging",
@@ -97,7 +98,19 @@ interface BmsipClient {
     void refresh_voicemail();
 
     [Throws=FfiError]
+    void set_blf_targets(sequence<string> target_uris);
+
+    [Throws=FfiError]
     void dial(string target_uri);
+
+    [Throws=FfiError]
+    void dial_with_replaces(
+        string target_uri,
+        string call_id,
+        string to_tag,
+        string from_tag,
+        boolean early_only
+    );
 
     [Throws=FfiError]
     void ring(string call_id);
