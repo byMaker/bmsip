@@ -165,6 +165,7 @@ pub struct FfiEvent {
     pub call_id: Option<String>,
     pub detail: Option<String>,
     pub status_code: Option<u16>,
+    pub answered_elsewhere: bool,
     pub black_box_json: Option<String>,
 }
 
@@ -181,6 +182,7 @@ impl FfiEvent {
             }
             None => out.push_str(",\"status_code\":null"),
         }
+        let _ = write!(out, ",\"answered_elsewhere\":{}", self.answered_elsewhere);
         write_opt_str(&mut out, "black_box_json", self.black_box_json.as_deref());
         out.push('}');
         out
@@ -583,6 +585,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
                 call_id: None,
                 detail: Some(label),
                 status_code: None,
+                answered_elsewhere: false,
                 black_box_json: None,
             }
         }
@@ -605,6 +608,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
                 call_id: None,
                 detail: Some(detail),
                 status_code: Some(new_messages.min(u16::MAX as u32) as u16),
+                answered_elsewhere: false,
                 black_box_json: None,
             }
         }
@@ -619,6 +623,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: remote_uri,
             detail: Some(format!("{target_uri}|{}", status.as_str())),
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::OutboundCallStarted { call_id } => FfiEvent {
@@ -626,6 +631,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: Some(call_id),
             detail: None,
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::IncomingCall { call_id, from, to } => FfiEvent {
@@ -633,6 +639,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: Some(call_id),
             detail: Some(format!("{from} -> {to}")),
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::CallRinging {
@@ -643,6 +650,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: Some(call_id),
             detail: None,
             status_code: Some(status_code),
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::EarlyMediaStarted {
@@ -654,6 +662,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: Some(call_id),
             detail: Some(format!("codec={codec}, remote_rtp={remote_rtp}")),
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::CallEstablished {
@@ -665,6 +674,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: Some(call_id),
             detail: Some(format!("codec={codec}, remote_rtp={remote_rtp}")),
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::CallMediaUpdated {
@@ -675,6 +685,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: Some(call_id),
             detail: Some(format!("remote_rtp={remote_rtp}")),
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::CallHoldChanged {
@@ -688,6 +699,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
                 "local_hold={local_hold}, remote_hold={remote_hold}"
             )),
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::CallTransferRequested { call_id, refer_to } => FfiEvent {
@@ -695,6 +707,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: Some(call_id),
             detail: Some(refer_to),
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::TransferStatus {
@@ -707,6 +720,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: Some(call_id),
             detail: Some(format!("{reason} (terminated={terminated})")),
             status_code: Some(status_code),
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::DtmfReceived { call_id, digit } => FfiEvent {
@@ -714,18 +728,21 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: Some(call_id),
             detail: Some(digit.to_char().to_string()),
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::CallTerminated {
             call_id,
             status_code,
             reason,
+            answered_elsewhere,
             black_box_json,
         } => FfiEvent {
             kind: FfiEventKind::CallTerminated,
             call_id: Some(call_id),
             detail: Some(reason),
             status_code,
+            answered_elsewhere,
             black_box_json: Some(black_box_json),
         },
         EngineEvent::Suspended => FfiEvent {
@@ -733,6 +750,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: None,
             detail: None,
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::Resumed { local_sip_addr } => FfiEvent {
@@ -740,6 +758,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: None,
             detail: Some(local_sip_addr.to_string()),
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::NetworkUpdated { local_sip_addr } => FfiEvent {
@@ -747,6 +766,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: None,
             detail: Some(local_sip_addr.to_string()),
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::TelemetryExported { call_id, json } => FfiEvent {
@@ -754,6 +774,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id,
             detail: None,
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: Some(json),
         },
         EngineEvent::Warning(msg) => FfiEvent {
@@ -761,6 +782,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: None,
             detail: Some(msg),
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
         EngineEvent::Stopped => FfiEvent {
@@ -768,6 +790,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: None,
             detail: None,
             status_code: None,
+            answered_elsewhere: false,
             black_box_json: None,
         },
     }

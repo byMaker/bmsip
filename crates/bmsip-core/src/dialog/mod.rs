@@ -376,6 +376,7 @@ pub enum UaEvent {
         status_code: Option<u16>,
         reason: String,
         reason_header: Option<ReasonHeader>,
+        answered_elsewhere: bool,
     },
     ProtocolWarning(String),
 }
@@ -4247,6 +4248,7 @@ impl UserAgent {
         }
 
         if let Some((cid, local_tag)) = matching_call {
+            let reason_header = extract_reason_header(&request.headers);
             if let Some(call) = self.calls.get_mut(&cid) {
                 call.pending_reliable_1xx = None;
                 if let (Some(inv_tx), Some(inv_req)) =
@@ -4261,7 +4263,12 @@ impl UserAgent {
                     }
                 }
             }
-            self.terminate_call(&cid, Some(487), "Request Terminated".to_string());
+            self.terminate_call_with_reason(
+                &cid,
+                Some(487),
+                "Request Terminated".to_string(),
+                reason_header,
+            );
         }
     }
 
@@ -6925,6 +6932,12 @@ impl UserAgent {
         reason_header: Option<ReasonHeader>,
     ) {
         if let Some(mut call) = self.calls.remove(call_id) {
+            let answered_elsewhere = status_code != Some(486)
+                && call.direction == CallDirection::Inbound
+                && matches!(call.state, CallState::Incoming | CallState::Ringing)
+                && reason_header
+                    .as_ref()
+                    .is_some_and(ReasonHeader::is_answered_elsewhere);
             call.state = CallState::Terminated;
             self.tx_to_call.retain(|_, (cid, _)| cid != call_id);
             self.pending_events.push_back(UaEvent::CallTerminated {
@@ -6932,6 +6945,7 @@ impl UserAgent {
                 status_code,
                 reason,
                 reason_header,
+                answered_elsewhere,
             });
         }
     }
@@ -7235,9 +7249,11 @@ fn constrain_answer_direction(offer_dir: Direction, local_hold: bool) -> Directi
 }
 
 fn extract_reason_header(headers: &crate::sip::Headers) -> Option<ReasonHeader> {
-    headers
-        .get("Reason")
-        .and_then(|v| ReasonHeader::parse(v).ok())
+    let reasons = ReasonHeader::from_headers(headers);
+    if let Some(found) = reasons.iter().find(|r| r.is_answered_elsewhere()) {
+        return Some(found.clone());
+    }
+    reasons.into_iter().next()
 }
 
 fn parse_sipfrag_status(body: &[u8]) -> (u16, String) {

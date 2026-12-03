@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-03
+
+### Added
+- **RFC 3326 `Reason` Propagation on Inbound `CANCEL` (`bmsip-core`, `bmsip-engine`, `bmsip-ffi`, `bmsip-cli`):**
+  - Added `ReasonHeader::parse_list`, `ReasonHeader::from_headers`, and `ReasonHeader::is_answered_elsewhere()` (`SIP;cause=200` or ITU-T `Q.850;cause=26`), updating `ReasonHeader::parse` to isolate comma-separated list entries safely.
+  - Updated `UserAgent::on_inbound_cancel` to extract `Reason` headers via `extract_reason_header` (preferring answered-elsewhere causes across repeated or comma-separated `Reason` headers) instead of discarding them.
+  - Added `answered_elsewhere: bool` to `UaEvent::CallTerminated`, `EngineEvent::CallTerminated`, and `FfiEvent` (`bmsip.udl` + C-API JSON serialization), computed strictly for unanswered inbound calls (`Incoming` / `Ringing`, excluding local `486` declines), plus Flight Recorder and `bmsip-cli` event logging and Asterisk pickup integration assertions.
+
+### Documentation
+- Synchronized `Cargo.toml`, `CHANGELOG.md`, `README.md`, `ARCHITECTURE.md`, and `docs/SDK_GUIDE.md` to `0.19.0`.
+
 ## [0.18.0] - 2026-12-02
 
 ### Added

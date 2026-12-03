@@ -3680,10 +3680,13 @@ fn live_asterisk_blf_dialog_subscription_and_directed_pickup() {
     assert!(
         wait_for_engine_event(&eng_1002, Duration::from_secs(5), |e| matches!(
             e,
-            EngineEvent::CallTerminated { .. }
+            EngineEvent::CallTerminated {
+                answered_elsewhere: true,
+                ..
+            }
         ))
         .is_some(),
-        "expected 1002 ringing leg terminated after directed pickup"
+        "expected 1002 ringing leg terminated with answered_elsewhere=true after directed pickup"
     );
     assert!(
         wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
@@ -3774,6 +3777,56 @@ fn live_asterisk_blf_dialog_subscription_and_directed_pickup() {
         ))
         .is_some(),
         "expected BLF Idle NOTIFY after 1002 hangs up"
+    );
+
+    // Phase 3: Caller cancels ringing call normally -> 1002 sees answered_elsewhere=false.
+    eng_1003
+        .send_command(EngineCommand::Dial {
+            target_uri: SipUri::parse(&format!("sip:1002@{asterisk_addr}")).unwrap(),
+        })
+        .unwrap();
+    let caller_cid_cancel = match wait_for_engine_event(&eng_1003, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::OutboundCallStarted { .. })
+    })
+    .expect("1003 OutboundCallStarted phase 3")
+    {
+        EngineEvent::OutboundCallStarted { call_id } => call_id,
+        _ => unreachable!(),
+    };
+    let callee_cid_cancel = match wait_for_engine_event(&eng_1002, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::IncomingCall { .. })
+    })
+    .expect("1002 IncomingCall phase 3")
+    {
+        EngineEvent::IncomingCall { call_id, .. } => call_id,
+        _ => unreachable!(),
+    };
+    eng_1002
+        .send_command(EngineCommand::Ring {
+            call_id: callee_cid_cancel,
+        })
+        .unwrap();
+    let _ = wait_for_engine_event(&eng_1003, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::CallRinging { .. })
+    });
+    eng_1003
+        .send_command(EngineCommand::Hangup {
+            call_id: caller_cid_cancel,
+        })
+        .unwrap();
+    let _ = wait_for_engine_event(&eng_1003, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::CallTerminated { .. })
+    });
+    assert!(
+        wait_for_engine_event(&eng_1002, Duration::from_secs(5), |e| matches!(
+            e,
+            EngineEvent::CallTerminated {
+                answered_elsewhere: false,
+                ..
+            }
+        ))
+        .is_some(),
+        "expected normal caller CANCEL to report answered_elsewhere=false on 1002"
     );
 
     let _ = eng_1001.shutdown();

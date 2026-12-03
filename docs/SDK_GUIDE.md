@@ -127,7 +127,7 @@ Drain events with `engine.try_recv_event()`, `engine.recv_event_timeout(timeout)
 - `CallTransferRequested { call_id, refer_to }`
 - `TransferStatus { call_id, status_code, reason, terminated }`
 - `DtmfReceived { call_id, digit }`
-- `CallTerminated { call_id, status_code, reason, black_box_json }`
+- `CallTerminated { call_id, status_code, reason, answered_elsewhere, black_box_json }`
 - `Suspended`, `Resumed { local_sip_addr }`, `NetworkUpdated { local_sip_addr }`
 - `TelemetryExported { call_id, json }`
 - `Warning(String)`
@@ -159,7 +159,7 @@ Defined in [`crates/bmsip-ffi/src/bmsip.udl`](../crates/bmsip-ffi/src/bmsip.udl)
 - **Audio Exchange:**
   - `push_captured_pcm(samples)` — pushes one 20 ms (`160` @ 8 kHz, `320` @ 16 kHz, or `960` @ 48 kHz) mono PCM frame captured from OS audio.
   - `pop_playout_pcm() -> sequence<i16>?` — pops the next decoded 20 ms frame sized for `audio_sample_rate_hz()`.
-- **Event Polling:** `poll_event(timeout_ms) -> FfiEvent?` polls via `EngineEventReceiver` without locking concurrent `dial`/`hangup`/`shutdown` calls, returning structured `FfiEventKind`, `call_id`, `detail`, `status_code`, and `black_box_json`.
+- **Event Polling:** `poll_event(timeout_ms) -> FfiEvent?` polls via `EngineEventReceiver` without locking concurrent `dial`/`hangup`/`shutdown` calls, returning structured `FfiEventKind`, `call_id`, `detail`, `status_code`, `answered_elsewhere`, and `black_box_json`.
 - **Call Control, BLF & Voicemail Methods:** `ring_early_media(call_id)`, `hold(call_id)`, `resume_call(call_id)`, `transfer(call_id, target_uri)`, `attended_transfer(call_id, target_call_id)`, `set_active_call(call_id)`, `send_info_dtmf(call_id, digit, duration_ms)`, `refresh_voicemail()`, `set_blf_targets(target_uris)`, and `dial_with_replaces(target_uri, call_id, to_tag, from_tag, early_only)` map directly to `EngineCommand` and report state updates via `FfiEventKind::{EarlyMediaStarted, CallHoldChanged, CallTransferRequested, TransferStatus, DtmfReceived, VoicemailUpdated, BlfUpdated}`.
 - **Errors (`FfiError`):** `"InvalidArgument"`, `"RuntimeError"`, `"Closed"`.
 

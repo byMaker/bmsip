@@ -3219,3 +3219,195 @@ fn p2_reinvite_491_backoff_retry_update_glare_and_replaces_codes() {
     };
     assert_eq!(resp_603.status_code, 603);
 }
+
+#[test]
+fn inbound_cancel_rfc3326_reason_sets_answered_elsewhere() {
+    let t0 = Instant::now();
+    let reg = SipUri::parse("sip:pbx.local:5060").unwrap();
+
+    let make_ringing_bob = |cid: &str, branch: &str| -> UserAgent {
+        let mut bob = UserAgent::new(UaConfig::new(
+            "bob",
+            "pw",
+            "pbx.local",
+            reg.clone(),
+            "10.0.0.2",
+            5062,
+        ));
+        let mut inv = SipRequest::new(
+            Method::Invite,
+            SipUri::parse("sip:bob@10.0.0.2:5062").unwrap(),
+        )
+        .with_body(
+            "application/sdp",
+            SdpSession::new("alice", "1", "10.0.0.1", 40000, vec![RtpCodec::pcmu()])
+                .to_string()
+                .into_bytes(),
+        );
+        inv.headers
+            .add("Via", format!("SIP/2.0/UDP 10.0.0.1:5060;branch={branch}"));
+        inv.headers.set("From", "<sip:alice@pbx.local>;tag=from-1");
+        inv.headers.set("To", "<sip:bob@pbx.local>");
+        inv.headers.set("Call-ID", cid);
+        inv.headers.set("CSeq", "1 INVITE");
+        let _ = bob.receive_datagram(&inv.to_bytes(), t0);
+        let _ = bob.poll_transmit();
+        bob.ring(cid, t0).unwrap();
+        let _ = bob.poll_transmit();
+        let _ = bob.drain_events();
+        bob
+    };
+
+    // 1a. Repeated Reason headers where second header carries SIP;cause=200.
+    let mut bob1 = make_ringing_bob("cancel-dual-hdr", "z9hG4bK-c1");
+    let mut cancel1 = SipRequest::new(
+        Method::Cancel,
+        SipUri::parse("sip:bob@10.0.0.2:5062").unwrap(),
+    );
+    cancel1
+        .headers
+        .add("Via", "SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK-c1");
+    cancel1
+        .headers
+        .set("From", "<sip:alice@pbx.local>;tag=from-1");
+    cancel1.headers.set("To", "<sip:bob@pbx.local>");
+    cancel1.headers.set("Call-ID", "cancel-dual-hdr");
+    cancel1.headers.set("CSeq", "1 CANCEL");
+    cancel1
+        .headers
+        .add("Reason", "Q.850;cause=16;text=\"Normal Clearing\"");
+    cancel1
+        .headers
+        .add("Reason", "SIP;cause=200;text=\"Call completed elsewhere\"");
+    let ev1 = bob1.receive_datagram(&cancel1.to_bytes(), t0);
+    assert!(
+        ev1.iter().any(|e| matches!(
+            e,
+            UaEvent::CallTerminated {
+                status_code: Some(487),
+                answered_elsewhere: true,
+                reason_header: Some(rh),
+                ..
+            } if rh.protocol.eq_ignore_ascii_case("SIP") && rh.cause == Some(200)
+        )),
+        "ev1={ev1:?}"
+    );
+
+    // 1b. Single Reason header carrying Q.850;cause=26 (Non-selected user clearing).
+    let mut bob2 = make_ringing_bob("cancel-q850-26", "z9hG4bK-c2");
+    let mut cancel2 = SipRequest::new(
+        Method::Cancel,
+        SipUri::parse("sip:bob@10.0.0.2:5062").unwrap(),
+    );
+    cancel2
+        .headers
+        .add("Via", "SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK-c2");
+    cancel2
+        .headers
+        .set("From", "<sip:alice@pbx.local>;tag=from-1");
+    cancel2.headers.set("To", "<sip:bob@pbx.local>");
+    cancel2.headers.set("Call-ID", "cancel-q850-26");
+    cancel2.headers.set("CSeq", "1 CANCEL");
+    cancel2.headers.add(
+        "Reason",
+        "Q.850;cause=26;text=\"Non-selected user clearing\"",
+    );
+    let ev2 = bob2.receive_datagram(&cancel2.to_bytes(), t0);
+    assert!(
+        ev2.iter().any(|e| matches!(
+            e,
+            UaEvent::CallTerminated {
+                status_code: Some(487),
+                answered_elsewhere: true,
+                reason_header: Some(rh),
+                ..
+            } if rh.protocol.eq_ignore_ascii_case("Q.850") && rh.cause == Some(26)
+        )),
+        "ev2={ev2:?}"
+    );
+
+    // 1c. Comma-separated Reason header list with Q.850;cause=16 followed by SIP;cause=200.
+    let mut bob3 = make_ringing_bob("cancel-comma", "z9hG4bK-c3");
+    let mut cancel3 = SipRequest::new(
+        Method::Cancel,
+        SipUri::parse("sip:bob@10.0.0.2:5062").unwrap(),
+    );
+    cancel3
+        .headers
+        .add("Via", "SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK-c3");
+    cancel3
+        .headers
+        .set("From", "<sip:alice@pbx.local>;tag=from-1");
+    cancel3.headers.set("To", "<sip:bob@pbx.local>");
+    cancel3.headers.set("Call-ID", "cancel-comma");
+    cancel3.headers.set("CSeq", "1 CANCEL");
+    cancel3.headers.set(
+        "Reason",
+        "Q.850;cause=16, SIP;cause=200;text=\"Call completed elsewhere\"",
+    );
+    let ev3 = bob3.receive_datagram(&cancel3.to_bytes(), t0);
+    assert!(
+        ev3.iter().any(|e| matches!(
+            e,
+            UaEvent::CallTerminated {
+                status_code: Some(487),
+                answered_elsewhere: true,
+                ..
+            }
+        )),
+        "ev3={ev3:?}"
+    );
+
+    // 2. Normal caller hangup (Q.850;cause=16 or absent Reason) MUST keep answered_elsewhere = false.
+    let mut bob4 = make_ringing_bob("cancel-normal", "z9hG4bK-c4");
+    let mut cancel4 = SipRequest::new(
+        Method::Cancel,
+        SipUri::parse("sip:bob@10.0.0.2:5062").unwrap(),
+    );
+    cancel4
+        .headers
+        .add("Via", "SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK-c4");
+    cancel4
+        .headers
+        .set("From", "<sip:alice@pbx.local>;tag=from-1");
+    cancel4.headers.set("To", "<sip:bob@pbx.local>");
+    cancel4.headers.set("Call-ID", "cancel-normal");
+    cancel4.headers.set("CSeq", "1 CANCEL");
+    cancel4
+        .headers
+        .set("Reason", "Q.850;cause=16;text=\"Normal Clearing\"");
+    let ev4 = bob4.receive_datagram(&cancel4.to_bytes(), t0);
+    assert!(
+        ev4.iter().any(|e| matches!(
+            e,
+            UaEvent::CallTerminated {
+                status_code: Some(487),
+                answered_elsewhere: false,
+                ..
+            }
+        )),
+        "ev4={ev4:?}"
+    );
+
+    // 3. Established call terminated via BYE carrying SIP;cause=200 MUST keep answered_elsewhere = false.
+    let mut cluster = MiniSipCluster::new(t0, clean_policy(), 91);
+    let (cid, _, _) = establish_clean_cluster_call(&mut cluster, 40100, 50100);
+    cluster
+        .alice
+        .hangup_with_reason(
+            &cid,
+            Some(ReasonHeader::sip(200, "Call completed elsewhere")),
+            cluster.now,
+        )
+        .unwrap();
+    let (_, b_end) = cluster.step_until(20, Some(cluster.now + Duration::from_secs(2)));
+    assert!(b_end.iter().any(|e| matches!(
+        e,
+        UaEvent::CallTerminated {
+            status_code: Some(200),
+            answered_elsewhere: false,
+            reason_header: Some(_),
+            ..
+        }
+    )));
+}

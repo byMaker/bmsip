@@ -774,9 +774,17 @@ impl ReasonHeader {
     }
 
     /// Parses `<protocol>[;cause=<u16>][;text="..."]`.
+    ///
+    /// If a comma-separated RFC 3326 list is passed directly, only the first non-empty
+    /// reason item is parsed; use [`ReasonHeader::parse_list`] or [`ReasonHeader::from_headers`]
+    /// to retain every entry.
     pub fn parse(input: &str) -> Result<Self, SipError> {
-        let trimmed = input.trim();
-        let mut parts = split_unquoted(trimmed, ';').into_iter();
+        let first = split_unquoted(input.trim(), ',')
+            .into_iter()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .ok_or_else(|| SipError::ParseError(format!("empty Reason header '{input}'")))?;
+        let mut parts = split_unquoted(first, ';').into_iter();
         let protocol = parts
             .next()
             .map(str::trim)
@@ -804,6 +812,32 @@ impl ReasonHeader {
             cause,
             text,
         })
+    }
+
+    /// Parses a comma-separated RFC 3326 `Reason` header value into all valid entries.
+    pub fn parse_list(input: &str) -> Vec<Self> {
+        split_unquoted(input.trim(), ',')
+            .into_iter()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter_map(|item| Self::parse(item).ok())
+            .collect()
+    }
+
+    /// Extracts all RFC 3326 `Reason` entries across repeated and comma-separated `Reason` headers.
+    pub fn from_headers(headers: &Headers) -> Vec<Self> {
+        headers
+            .get_all("Reason")
+            .into_iter()
+            .flat_map(Self::parse_list)
+            .collect()
+    }
+
+    /// Returns `true` when this `Reason` indicates RFC 3326 "Call completed elsewhere"
+    /// (`SIP;cause=200` or ITU-T `Q.850;cause=26`).
+    pub fn is_answered_elsewhere(&self) -> bool {
+        (self.protocol.eq_ignore_ascii_case("SIP") && self.cause == Some(200))
+            || (self.protocol.eq_ignore_ascii_case("Q.850") && self.cause == Some(26))
     }
 }
 
@@ -1170,5 +1204,44 @@ mod tests {
         hdrs.add("P-Asserted-Identity", "<sip:1001@pbx.local>");
         let ci = CallerIdentity::from_headers(&hdrs).unwrap();
         assert_eq!(ci.asserted_identity.unwrap().uri.scheme, SipScheme::Tel);
+    }
+
+    #[test]
+    fn parses_multi_header_and_comma_separated_rfc3326_reasons() {
+        let mut multi = Headers::new();
+        multi.add(
+            "Reason",
+            "Q.850;cause=26;text=\"Non-selected user clearing\"",
+        );
+        multi.add("Reason", "SIP;cause=200;text=\"Call completed elsewhere\"");
+        let parsed_multi = ReasonHeader::from_headers(&multi);
+        assert_eq!(parsed_multi.len(), 2);
+        assert!(parsed_multi[0].is_answered_elsewhere());
+        assert!(parsed_multi[1].is_answered_elsewhere());
+
+        let mut split_order = Headers::new();
+        split_order.add("Reason", "Q.850;cause=16;text=\"Normal Clearing\"");
+        split_order.add(
+            "Reason",
+            "sip ; CAUSE=200;text=\"Call completed elsewhere\"",
+        );
+        let parsed_split = ReasonHeader::from_headers(&split_order);
+        assert_eq!(parsed_split.len(), 2);
+        assert!(!parsed_split[0].is_answered_elsewhere());
+        assert!(parsed_split[1].is_answered_elsewhere());
+
+        let comma_list = ReasonHeader::parse_list(
+            "Q.850;cause=26;text=\"Non-selected, user\", SIP;cause=200;text=\"Call completed elsewhere\"",
+        );
+        assert_eq!(comma_list.len(), 2);
+        assert_eq!(comma_list[0].protocol, "Q.850");
+        assert_eq!(comma_list[0].cause, Some(26));
+        assert_eq!(comma_list[0].text.as_deref(), Some("Non-selected, user"));
+        assert_eq!(comma_list[1].protocol, "SIP");
+        assert_eq!(comma_list[1].cause, Some(200));
+
+        assert!(!ReasonHeader::q850(16, "Normal").is_answered_elsewhere());
+        assert!(!ReasonHeader::sip(487, "Terminated").is_answered_elsewhere());
+        assert!(ReasonHeader::parse("   ").is_err());
     }
 }

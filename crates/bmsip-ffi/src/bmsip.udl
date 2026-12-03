@@ -57,6 +57,7 @@ dictionary FfiEvent {
     string? call_id;
     string? detail;
     u16? status_code;
+    boolean answered_elsewhere;
     string? black_box_json;
 };
 

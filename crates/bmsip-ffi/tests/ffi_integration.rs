@@ -95,9 +95,12 @@ fn udl_schema_matches_rust_sdk_surface() {
             call_id: Some("cid".to_string()),
             detail: Some("ok".to_string()),
             status_code: Some(200),
+            answered_elsewhere: false,
             black_box_json: None,
         };
-        assert!(ev.to_json().contains(k.as_str()));
+        let encoded = ev.to_json();
+        assert!(encoded.contains(k.as_str()));
+        assert!(encoded.contains("\"answered_elsewhere\":false"));
     }
 }
 

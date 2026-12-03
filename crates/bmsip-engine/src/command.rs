@@ -216,6 +216,7 @@ pub enum EngineEvent {
         call_id: String,
         status_code: Option<u16>,
         reason: String,
+        answered_elsewhere: bool,
         black_box_json: String,
     },
     Suspended,

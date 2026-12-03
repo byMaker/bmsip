@@ -953,9 +953,10 @@ impl WorkerCtx {
                     call_id,
                     status_code,
                     reason,
+                    answered_elsewhere,
                     ..
                 } => {
-                    self.on_call_terminated(&call_id, status_code, reason, now);
+                    self.on_call_terminated(&call_id, status_code, reason, answered_elsewhere, now);
                 }
                 UaEvent::CallHoldChanged {
                     call_id,
@@ -1326,6 +1327,7 @@ impl WorkerCtx {
         call_id: &str,
         status_code: Option<u16>,
         reason: String,
+        answered_elsewhere: bool,
         now: Instant,
     ) {
         self.pending_rtp_sockets.remove(call_id);
@@ -1350,7 +1352,9 @@ impl WorkerCtx {
             now,
             TelemetryCategory::DialogFsm,
             Some(call_id),
-            format!("call terminated code={status_code:?} reason={reason}"),
+            format!(
+                "call terminated code={status_code:?} answered_elsewhere={answered_elsewhere} reason={reason}"
+            ),
         );
         let snap = self.recorder.finish_call(
             call_id,
@@ -1365,6 +1369,7 @@ impl WorkerCtx {
             call_id: call_id.to_string(),
             status_code,
             reason,
+            answered_elsewhere,
             black_box_json,
         });
     }

@@ -1227,9 +1227,12 @@ fn log_engine_event(ev: &EngineEvent) {
             call_id,
             status_code,
             reason,
+            answered_elsewhere,
             ..
         } => {
-            eprintln!("[bmsip] terminated: {call_id} status={status_code:?} reason={reason}");
+            eprintln!(
+                "[bmsip] terminated: {call_id} status={status_code:?} answered_elsewhere={answered_elsewhere} reason={reason}"
+            );
         }
         EngineEvent::Suspended => eprintln!("[bmsip] suspended"),
         EngineEvent::Resumed { local_sip_addr } => {
