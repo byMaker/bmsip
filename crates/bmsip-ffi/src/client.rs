@@ -618,6 +618,7 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             remote_uri,
             remote_display: _,
             pickup_replaces: _,
+            note: _,
         } => FfiEvent {
             kind: FfiEventKind::BlfUpdated,
             call_id: remote_uri,

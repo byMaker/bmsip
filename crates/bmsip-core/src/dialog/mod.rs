@@ -14,17 +14,18 @@ use crate::sdp::{
 };
 use crate::sip::{
     BlfDialogEntry, BlfDialogState, BlfStatus, CSeq, CallerIdentity, DialogInfoDocument,
-    DialogInfoState, MessageSummary, Method, NameAddr, RAck, ReasonHeader, ReplacesHeader,
-    SessionExpires, SessionRefresher, SipMessage, SipRequest, SipResponse, SipScheme, SipTransport,
-    SipUri, Via, BLF_CONTENT_TYPE, BLF_EVENT_PACKAGE, MAX_DIALOG_ENTRIES, MWI_CONTENT_TYPE,
-    MWI_EVENT_PACKAGE,
+    DialogInfoState, MessageSummary, Method, NameAddr, PidfDocument, PresenceActivity,
+    PresenceBasicState, RAck, ReasonHeader, ReplacesHeader, SessionExpires, SessionRefresher,
+    SipMessage, SipRequest, SipResponse, SipScheme, SipTransport, SipUri, Via, BLF_CONTENT_TYPE,
+    BLF_EVENT_PACKAGE, MAX_DIALOG_ENTRIES, MWI_CONTENT_TYPE, MWI_EVENT_PACKAGE, PIDF_CONTENT_TYPE,
+    PRESENCE_ACCEPT_HEADER, PRESENCE_EVENT_PACKAGE, XPIDF_CONTENT_TYPE,
 };
 use crate::transaction::{RfcTimers, TransactionEvent, TransactionId, TransactionManager};
 
 pub const DEFAULT_USER_AGENT: &str = concat!("bmsip/", env!("CARGO_PKG_VERSION"));
 const ALLOW_METHODS: &str =
     "INVITE, ACK, CANCEL, BYE, OPTIONS, UPDATE, PRACK, INFO, REFER, NOTIFY, SUBSCRIBE";
-const ALLOW_EVENTS: &str = "message-summary, dialog, refer";
+const ALLOW_EVENTS: &str = "message-summary, dialog, presence, refer";
 const SUPPORTED_EXTENSIONS: &str = "timer, 100rel, replaces";
 const MWI_AUTO_SUBSCRIBE_DELAY: Duration = Duration::from_millis(1500);
 const DEFAULT_MWI_EXPIRES_SECS: u32 = 3600;
@@ -33,8 +34,15 @@ const MIN_MWI_EXPIRES_SECS: u32 = 60;
 pub const MAX_BLF_TARGETS: usize = 64;
 const DEFAULT_BLF_EXPIRES_SECS: u32 = 600;
 const MIN_BLF_EXPIRES_SECS: u32 = 60;
-const BLF_ERROR_RETRY_DELAY: Duration = Duration::from_secs(60);
-const BLF_TERMINATED_REJECTED_DELAY: Duration = Duration::from_secs(120);
+
+fn blf_backoff_delay(step: u8) -> Duration {
+    match step {
+        0 => Duration::from_secs(60),
+        1 => Duration::from_secs(120),
+        2 => Duration::from_secs(300),
+        _ => Duration::from_secs(900),
+    }
+}
 const MAX_STALE_AUTH_RETRIES: u8 = 3;
 const MAX_SESSION_TIMER_RETRIES: u8 = 3;
 const MAX_GLARE_RETRIES: u8 = 3;
@@ -141,6 +149,9 @@ pub struct UaConfig {
     pub mwi_target_uri: Option<SipUri>,
     /// Requested expiry interval in seconds for outbound MWI `SUBSCRIBE` dialogs (default `3600`, minimum `60`).
     pub mwi_expires_secs: u32,
+    /// When `true` (default), sends a companion `Event: presence` (RFC 3863/4480 PIDF) subscription
+    /// alongside each RFC 4235 `Event: dialog` BLF target so unregistered peers report `Offline`.
+    pub blf_presence_enabled: bool,
 }
 
 impl UaConfig {
@@ -182,6 +193,7 @@ impl UaConfig {
             mwi_mode: MwiMode::Disabled,
             mwi_target_uri: None,
             mwi_expires_secs: DEFAULT_MWI_EXPIRES_SECS,
+            blf_presence_enabled: true,
         }
     }
 
@@ -266,6 +278,12 @@ impl UaConfig {
         self
     }
 
+    /// Enables or disables companion `Event: presence` (PIDF/RPID) subscriptions for BLF targets.
+    pub fn with_blf_presence(mut self, enabled: bool) -> Self {
+        self.blf_presence_enabled = enabled;
+        self
+    }
+
     /// Evaluates the effective SRTP mode enforcing RFC 4568 §8 (SDES requires TLS unless explicitly overridden).
     pub fn effective_srtp_mode(&self) -> Result<SrtpMode, SipError> {
         let sdes_transport_allowed =
@@ -323,6 +341,7 @@ pub enum UaEvent {
         remote_uri: Option<String>,
         remote_display: Option<String>,
         pickup_replaces: Option<ReplacesHeader>,
+        note: Option<String>,
     },
     IncomingCall {
         call_id: String,
@@ -492,17 +511,52 @@ impl MwiSession {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BlfSubKind {
+    Dialog,
+    Presence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DialogLegOutcome {
+    Pending,
+    Active,
+    Unsupported { detail: String },
+    Unavailable { detail: String },
+    OfflineTransient,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PresenceLegOutcome {
+    Unknown,
+    Open {
+        dnd: bool,
+        busy_fallback: bool,
+        note: Option<String>,
+    },
+    Closed {
+        note: Option<String>,
+    },
+    Unsupported {
+        detail: String,
+    },
+    Unavailable {
+        detail: String,
+    },
+    OfflineTransient,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BlfSnapshot {
     status: BlfStatus,
     remote_uri: Option<String>,
     remote_display: Option<String>,
     pickup_replaces: Option<ReplacesHeader>,
+    note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct BlfSubSession {
-    target_uri: SipUri,
+struct PeerSubDialog {
     call_id: String,
     local_tag: String,
     remote_tag: Option<String>,
@@ -515,13 +569,30 @@ struct BlfSubSession {
     auth: AuthRetryState,
     interval_too_brief_retried: bool,
     subscribe_due_at: Option<Instant>,
-    unsubscribing: bool,
-    last_version: Option<u32>,
-    dialogs: Vec<BlfDialogEntry>,
-    last_emitted: Option<BlfSnapshot>,
+    error_backoff_step: u8,
+    halted_until_reregister: bool,
 }
 
-impl BlfSubSession {
+impl PeerSubDialog {
+    fn new(call_id: String, local_tag: String) -> Self {
+        Self {
+            call_id,
+            local_tag,
+            remote_tag: None,
+            remote_target: None,
+            route_set: Vec::new(),
+            cseq: 0,
+            remote_cseq: None,
+            active_tx: None,
+            pending_expires: 0,
+            auth: AuthRetryState::default(),
+            interval_too_brief_retried: false,
+            subscribe_due_at: None,
+            error_backoff_step: 0,
+            halted_until_reregister: false,
+        }
+    }
+
     fn reset_dialog(&mut self, call_id: String, local_tag: String) {
         self.call_id = call_id;
         self.local_tag = local_tag;
@@ -535,6 +606,64 @@ impl BlfSubSession {
         self.auth.reset();
         self.interval_too_brief_retried = false;
         self.subscribe_due_at = None;
+    }
+
+    fn can_auto_start(&self) -> bool {
+        !self.halted_until_reregister
+            && self.remote_tag.is_none()
+            && self.active_tx.is_none()
+            && self.subscribe_due_at.is_none()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BlfSubSession {
+    target_uri: SipUri,
+    dialog: PeerSubDialog,
+    presence: Option<PeerSubDialog>,
+    dialog_outcome: DialogLegOutcome,
+    presence_outcome: PresenceLegOutcome,
+    unsubscribing: bool,
+    last_version: Option<u32>,
+    dialogs: Vec<BlfDialogEntry>,
+    last_emitted: Option<BlfSnapshot>,
+}
+
+impl BlfSubSession {
+    fn leg(&self, kind: BlfSubKind) -> Option<&PeerSubDialog> {
+        match kind {
+            BlfSubKind::Dialog => Some(&self.dialog),
+            BlfSubKind::Presence => self.presence.as_ref(),
+        }
+    }
+
+    fn leg_mut(&mut self, kind: BlfSubKind) -> Option<&mut PeerSubDialog> {
+        match kind {
+            BlfSubKind::Dialog => Some(&mut self.dialog),
+            BlfSubKind::Presence => self.presence.as_mut(),
+        }
+    }
+
+    fn has_active_leg_or_tx(&self) -> bool {
+        self.dialog.active_tx.is_some()
+            || self.dialog.remote_tag.is_some()
+            || self
+                .presence
+                .as_ref()
+                .is_some_and(|p| p.active_tx.is_some() || p.remote_tag.is_some())
+    }
+
+    fn reset_all(&mut self, d_cid: String, d_ltag: String, p_cid: String, p_ltag: String) {
+        self.dialog.reset_dialog(d_cid, d_ltag);
+        self.dialog.error_backoff_step = 0;
+        self.dialog.halted_until_reregister = false;
+        if let Some(pres) = &mut self.presence {
+            pres.reset_dialog(p_cid, p_ltag);
+            pres.error_backoff_step = 0;
+            pres.halted_until_reregister = false;
+        }
+        self.dialog_outcome = DialogLegOutcome::Pending;
+        self.presence_outcome = PresenceLegOutcome::Unknown;
         self.last_version = None;
         self.dialogs.clear();
     }
@@ -682,7 +811,7 @@ pub struct UserAgent {
     mwi_session: MwiSession,
     blf_order: Vec<String>,
     blf_sessions: HashMap<String, BlfSubSession>,
-    tx_to_blf: HashMap<TransactionId, String>,
+    tx_to_blf: HashMap<TransactionId, (String, BlfSubKind)>,
     calls: HashMap<String, CallSession>,
     tx_to_call: HashMap<TransactionId, (String, CallTxKind)>,
     pending_events: VecDeque<UaEvent>,
@@ -905,12 +1034,26 @@ impl UserAgent {
         }
         let blf_keys = self.blf_order.clone();
         for key in blf_keys {
-            let should_unsub = self.blf_sessions.get_mut(&key).is_some_and(|s| {
-                s.subscribe_due_at = None;
-                s.remote_tag.is_some() && !s.unsubscribing
-            });
-            if should_unsub {
-                let _ = self.start_blf_subscribe(&key, 0, AuthAction::Keep, now);
+            let (unsub_pres, unsub_dlg) = self
+                .blf_sessions
+                .get_mut(&key)
+                .map(|s| {
+                    s.dialog.subscribe_due_at = None;
+                    let pres_ok = s.presence.as_mut().is_some_and(|p| {
+                        p.subscribe_due_at = None;
+                        p.remote_tag.is_some() && !s.unsubscribing
+                    });
+                    let dlg_ok = s.dialog.remote_tag.is_some() && !s.unsubscribing;
+                    (pres_ok, dlg_ok)
+                })
+                .unwrap_or((false, false));
+            if unsub_pres {
+                let _ =
+                    self.start_blf_subscribe(&key, BlfSubKind::Presence, 0, AuthAction::Keep, now);
+            }
+            if unsub_dlg {
+                let _ =
+                    self.start_blf_subscribe(&key, BlfSubKind::Dialog, 0, AuthAction::Keep, now);
             }
         }
         self.reg_session.interval_too_brief_retried = false;
@@ -963,19 +1106,52 @@ impl UserAgent {
             if desired.iter().any(|(k, _)| k == &key) {
                 continue;
             }
-            let can_unsub = registered
-                && self
-                    .blf_sessions
+            let (unsub_pres, unsub_dlg) = if registered {
+                self.blf_sessions
                     .get(&key)
-                    .is_some_and(|s| s.remote_tag.is_some() && !s.unsubscribing);
-            if can_unsub {
+                    .map(|s| {
+                        if s.unsubscribing {
+                            (false, false)
+                        } else {
+                            (
+                                s.presence.as_ref().is_some_and(|p| p.remote_tag.is_some()),
+                                s.dialog.remote_tag.is_some(),
+                            )
+                        }
+                    })
+                    .unwrap_or((false, false))
+            } else {
+                (false, false)
+            };
+            if unsub_pres || unsub_dlg {
                 if let Some(s) = self.blf_sessions.get_mut(&key) {
                     s.unsubscribing = true;
-                    s.subscribe_due_at = None;
-                    s.interval_too_brief_retried = false;
+                    s.dialog.subscribe_due_at = None;
+                    s.dialog.interval_too_brief_retried = false;
+                    if let Some(pres) = &mut s.presence {
+                        pres.subscribe_due_at = None;
+                        pres.interval_too_brief_retried = false;
+                    }
                     s.dialogs.clear();
                 }
-                let _ = self.start_blf_subscribe(&key, 0, AuthAction::Reset, now);
+                if unsub_pres {
+                    let _ = self.start_blf_subscribe(
+                        &key,
+                        BlfSubKind::Presence,
+                        0,
+                        AuthAction::Reset,
+                        now,
+                    );
+                }
+                if unsub_dlg {
+                    let _ = self.start_blf_subscribe(
+                        &key,
+                        BlfSubKind::Dialog,
+                        0,
+                        AuthAction::Reset,
+                        now,
+                    );
+                }
             } else {
                 self.remove_blf_session(&key);
             }
@@ -984,39 +1160,57 @@ impl UserAgent {
         for (key, uri) in desired {
             let existing_unsub = self.blf_sessions.get(&key).is_some_and(|s| s.unsubscribing);
             if existing_unsub {
-                let cid = self.next_call_id();
-                let ltag = self.next_tag();
+                let d_cid = self.next_call_id();
+                let d_ltag = self.next_tag();
+                let p_cid = self.next_call_id();
+                let p_ltag = self.next_tag();
                 if let Some(s) = self.blf_sessions.get_mut(&key) {
-                    if let Some(old_tx) = s.active_tx.take() {
+                    if let Some(old_tx) = s.dialog.active_tx.take() {
                         self.tx_to_blf.remove(&old_tx);
+                    }
+                    if let Some(pres) = &mut s.presence {
+                        if let Some(old_tx) = pres.active_tx.take() {
+                            self.tx_to_blf.remove(&old_tx);
+                        }
                     }
                     s.target_uri = uri;
                     s.unsubscribing = false;
                     s.last_emitted = None;
-                    s.reset_dialog(cid, ltag);
+                    if self.config.blf_presence_enabled && s.presence.is_none() {
+                        s.presence = Some(PeerSubDialog::new(p_cid.clone(), p_ltag.clone()));
+                    } else if !self.config.blf_presence_enabled {
+                        s.presence = None;
+                    }
+                    s.reset_all(d_cid, d_ltag, p_cid, p_ltag);
                 }
             } else if let Some(s) = self.blf_sessions.get_mut(&key) {
                 s.target_uri = uri;
+                if self.config.blf_presence_enabled && s.presence.is_none() {
+                    let p_cid = self.next_call_id();
+                    let p_ltag = self.next_tag();
+                    if let Some(s) = self.blf_sessions.get_mut(&key) {
+                        s.presence = Some(PeerSubDialog::new(p_cid, p_ltag));
+                    }
+                }
             } else {
-                let cid = self.next_call_id();
-                let ltag = self.next_tag();
+                let d_cid = self.next_call_id();
+                let d_ltag = self.next_tag();
+                let presence = if self.config.blf_presence_enabled {
+                    let p_cid = self.next_call_id();
+                    let p_ltag = self.next_tag();
+                    Some(PeerSubDialog::new(p_cid, p_ltag))
+                } else {
+                    None
+                };
                 self.blf_order.push(key.clone());
                 self.blf_sessions.insert(
                     key.clone(),
                     BlfSubSession {
                         target_uri: uri,
-                        call_id: cid,
-                        local_tag: ltag,
-                        remote_tag: None,
-                        remote_target: None,
-                        route_set: Vec::new(),
-                        cseq: 0,
-                        remote_cseq: None,
-                        active_tx: None,
-                        pending_expires: 0,
-                        auth: AuthRetryState::default(),
-                        interval_too_brief_retried: false,
-                        subscribe_due_at: None,
+                        dialog: PeerSubDialog::new(d_cid, d_ltag),
+                        presence,
+                        dialog_outcome: DialogLegOutcome::Pending,
+                        presence_outcome: PresenceLegOutcome::Unknown,
                         unsubscribing: false,
                         last_version: None,
                         dialogs: Vec::new(),
@@ -1026,20 +1220,7 @@ impl UserAgent {
             }
 
             if registered {
-                let need_start = self.blf_sessions.get(&key).is_some_and(|s| {
-                    !s.unsubscribing
-                        && s.remote_tag.is_none()
-                        && s.active_tx.is_none()
-                        && s.subscribe_due_at.is_none()
-                });
-                if need_start {
-                    let _ = self.start_blf_subscribe(
-                        &key,
-                        DEFAULT_BLF_EXPIRES_SECS,
-                        AuthAction::Reset,
-                        now,
-                    );
-                }
+                self.start_blf_legs_if_ready(&key, now);
             }
         }
 
@@ -2497,8 +2678,19 @@ impl UserAgent {
         let blf_dl = if matches!(self.reg_state, RegistrationState::Registered { .. }) {
             self.blf_sessions
                 .values()
-                .filter(|s| s.active_tx.is_none() && !s.unsubscribing)
-                .filter_map(|s| s.subscribe_due_at)
+                .filter(|s| !s.unsubscribing)
+                .flat_map(|s| {
+                    let d = (!s.dialog.halted_until_reregister && s.dialog.active_tx.is_none())
+                        .then_some(s.dialog.subscribe_due_at)
+                        .flatten();
+                    let p = s.presence.as_ref().and_then(|pr| {
+                        (!pr.halted_until_reregister && pr.active_tx.is_none())
+                            .then_some(pr.subscribe_due_at)
+                            .flatten()
+                    });
+                    [d, p]
+                })
+                .flatten()
                 .min()
         } else {
             None
@@ -2587,26 +2779,46 @@ impl UserAgent {
         }
 
         if matches!(self.reg_state, RegistrationState::Registered { .. }) {
-            let due_blf: Vec<String> = self
+            let due_blf: Vec<(String, BlfSubKind)> = self
                 .blf_order
                 .iter()
-                .filter(|k| {
-                    self.blf_sessions.get(*k).is_some_and(|s| {
-                        s.active_tx.is_none()
-                            && !s.unsubscribing
-                            && s.subscribe_due_at.is_some_and(|dl| now >= dl)
-                    })
+                .flat_map(|k| {
+                    let mut items = Vec::new();
+                    if let Some(s) = self.blf_sessions.get(k).filter(|s| !s.unsubscribing) {
+                        if let Some(pres) = &s.presence {
+                            if !pres.halted_until_reregister
+                                && pres.active_tx.is_none()
+                                && pres.subscribe_due_at.is_some_and(|dl| now >= dl)
+                            {
+                                items.push((k.clone(), BlfSubKind::Presence));
+                            }
+                        }
+                        if !s.dialog.halted_until_reregister
+                            && s.dialog.active_tx.is_none()
+                            && s.dialog.subscribe_due_at.is_some_and(|dl| now >= dl)
+                        {
+                            items.push((k.clone(), BlfSubKind::Dialog));
+                        }
+                    }
+                    items
                 })
-                .cloned()
                 .collect();
-            for key in due_blf {
-                if let Some(s) = self.blf_sessions.get_mut(&key) {
-                    s.subscribe_due_at = None;
-                    s.interval_too_brief_retried = false;
-                }
-                if let Err(err) =
-                    self.start_blf_subscribe(&key, DEFAULT_BLF_EXPIRES_SECS, AuthAction::Reset, now)
+            for (key, kind) in due_blf {
+                if let Some(leg) = self
+                    .blf_sessions
+                    .get_mut(&key)
+                    .and_then(|s| s.leg_mut(kind))
                 {
+                    leg.subscribe_due_at = None;
+                    leg.interval_too_brief_retried = false;
+                }
+                if let Err(err) = self.start_blf_subscribe(
+                    &key,
+                    kind,
+                    DEFAULT_BLF_EXPIRES_SECS,
+                    AuthAction::Reset,
+                    now,
+                ) {
                     self.pending_events
                         .push_back(UaEvent::ProtocolWarning(err.to_string()));
                 }
@@ -3103,20 +3315,29 @@ impl UserAgent {
     }
 
     fn allow_events_header(&self) -> &'static str {
-        if self.config.mwi_mode != MwiMode::Disabled {
-            ALLOW_EVENTS
-        } else {
-            "dialog, refer"
+        match (
+            self.config.mwi_mode != MwiMode::Disabled,
+            self.config.blf_presence_enabled,
+        ) {
+            (true, true) => ALLOW_EVENTS,
+            (true, false) => "message-summary, dialog, refer",
+            (false, true) => "dialog, presence, refer",
+            (false, false) => "dialog, refer",
         }
     }
 
     fn remove_blf_session(&mut self, key: &str) {
         if let Some(removed) = self.blf_sessions.remove(key) {
-            if let Some(tx_id) = removed.active_tx {
+            if let Some(tx_id) = removed.dialog.active_tx {
                 self.tx_to_blf.remove(&tx_id);
             }
+            if let Some(pres) = removed.presence {
+                if let Some(tx_id) = pres.active_tx {
+                    self.tx_to_blf.remove(&tx_id);
+                }
+            }
         }
-        self.tx_to_blf.retain(|_, k| k != key);
+        self.tx_to_blf.retain(|_, (k, _)| k != key);
         self.blf_order.retain(|k| k != key);
     }
 
@@ -3128,13 +3349,20 @@ impl UserAgent {
                 self.remove_blf_session(&key);
                 continue;
             }
-            let cid = self.next_call_id();
-            let ltag = self.next_tag();
+            let d_cid = self.next_call_id();
+            let d_ltag = self.next_tag();
+            let p_cid = self.next_call_id();
+            let p_ltag = self.next_tag();
             if let Some(s) = self.blf_sessions.get_mut(&key) {
-                if let Some(tx) = s.active_tx.take() {
+                if let Some(tx) = s.dialog.active_tx.take() {
                     self.tx_to_blf.remove(&tx);
                 }
-                s.reset_dialog(cid, ltag);
+                if let Some(pres) = &mut s.presence {
+                    if let Some(tx) = pres.active_tx.take() {
+                        self.tx_to_blf.remove(&tx);
+                    }
+                }
+                s.reset_all(d_cid, d_ltag, p_cid, p_ltag);
                 if emit_offline {
                     self.emit_blf_offline_if_needed(&key);
                 }
@@ -3149,6 +3377,7 @@ impl UserAgent {
                 remote_uri: None,
                 remote_display: None,
                 pickup_replaces: None,
+                note: None,
             };
             if s.last_emitted.as_ref() != Some(&offline) {
                 s.last_emitted = Some(offline);
@@ -3158,49 +3387,307 @@ impl UserAgent {
                     remote_uri: None,
                     remote_display: None,
                     pickup_replaces: None,
+                    note: None,
                 });
             }
         }
     }
 
-    fn blf_request_uri(session: &BlfSubSession) -> SipUri {
-        if session.remote_tag.is_some() {
-            session
-                .remote_target
+    fn start_blf_legs_if_ready(&mut self, key: &str, now: Instant) {
+        let (start_pres, start_dlg) = self
+            .blf_sessions
+            .get(key)
+            .filter(|s| !s.unsubscribing)
+            .map(|s| {
+                let p = self.config.blf_presence_enabled
+                    && s.presence
+                        .as_ref()
+                        .is_some_and(PeerSubDialog::can_auto_start);
+                let d = s.dialog.can_auto_start();
+                (p, d)
+            })
+            .unwrap_or((false, false));
+
+        // Start companion `Event: presence` before `Event: dialog` so PIDF state arrives first.
+        if start_pres {
+            if let Err(err) = self.start_blf_subscribe(
+                key,
+                BlfSubKind::Presence,
+                DEFAULT_BLF_EXPIRES_SECS,
+                AuthAction::Reset,
+                now,
+            ) {
+                self.pending_events
+                    .push_back(UaEvent::ProtocolWarning(err.to_string()));
+            }
+        }
+        if start_dlg {
+            if let Err(err) = self.start_blf_subscribe(
+                key,
+                BlfSubKind::Dialog,
+                DEFAULT_BLF_EXPIRES_SECS,
+                AuthAction::Reset,
+                now,
+            ) {
+                self.pending_events
+                    .push_back(UaEvent::ProtocolWarning(err.to_string()));
+            }
+        }
+    }
+
+    fn evaluate_blf_snapshot(session: &BlfSubSession) -> Option<BlfSnapshot> {
+        let presence_snapshot = |outcome: &PresenceLegOutcome,
+                                 pres_in_flight: bool,
+                                 fallback_detail: Option<&str>|
+         -> Option<BlfSnapshot> {
+            match outcome {
+                PresenceLegOutcome::Open {
+                    dnd: true, note, ..
+                } => Some(BlfSnapshot {
+                    status: BlfStatus::Busy,
+                    remote_uri: None,
+                    remote_display: None,
+                    pickup_replaces: None,
+                    note: note.clone().or_else(|| Some("Do Not Disturb".to_string())),
+                }),
+                PresenceLegOutcome::Open {
+                    busy_fallback: true,
+                    note,
+                    ..
+                } => Some(BlfSnapshot {
+                    status: BlfStatus::Busy,
+                    remote_uri: None,
+                    remote_display: None,
+                    pickup_replaces: None,
+                    note: note.clone(),
+                }),
+                PresenceLegOutcome::Open { note, .. } => Some(BlfSnapshot {
+                    status: BlfStatus::Idle,
+                    remote_uri: None,
+                    remote_display: None,
+                    pickup_replaces: None,
+                    note: note.clone(),
+                }),
+                PresenceLegOutcome::Closed { note } => Some(BlfSnapshot {
+                    status: BlfStatus::Offline,
+                    remote_uri: None,
+                    remote_display: None,
+                    pickup_replaces: None,
+                    note: note
+                        .clone()
+                        .or_else(|| Some("Extension unregistered".to_string())),
+                }),
+                PresenceLegOutcome::Unavailable { detail } => Some(BlfSnapshot {
+                    status: BlfStatus::Unavailable,
+                    remote_uri: None,
+                    remote_display: None,
+                    pickup_replaces: None,
+                    note: Some(detail.clone()),
+                }),
+                PresenceLegOutcome::OfflineTransient => Some(BlfSnapshot {
+                    status: BlfStatus::Offline,
+                    remote_uri: None,
+                    remote_display: None,
+                    pickup_replaces: None,
+                    note: None,
+                }),
+                PresenceLegOutcome::Unsupported { .. } => fallback_detail.map(|d| BlfSnapshot {
+                    status: BlfStatus::Unavailable,
+                    remote_uri: None,
+                    remote_display: None,
+                    pickup_replaces: None,
+                    note: Some(d.to_string()),
+                }),
+                PresenceLegOutcome::Unknown => {
+                    if pres_in_flight {
+                        None
+                    } else {
+                        fallback_detail.map(|d| BlfSnapshot {
+                            status: BlfStatus::Unavailable,
+                            remote_uri: None,
+                            remote_display: None,
+                            pickup_replaces: None,
+                            note: Some(d.to_string()),
+                        })
+                    }
+                }
+            }
+        };
+
+        let pres_in_flight = session
+            .presence
+            .as_ref()
+            .is_some_and(|p| p.active_tx.is_some() && !p.halted_until_reregister);
+
+        match &session.dialog_outcome {
+            DialogLegOutcome::Active => {
+                let (dlg_status, active_entry) =
+                    DialogInfoDocument::aggregate_dialogs(&session.dialogs);
+                match dlg_status {
+                    BlfStatus::Ringing => Some(BlfSnapshot {
+                        status: BlfStatus::Ringing,
+                        remote_uri: active_entry.and_then(|e| e.remote_uri.clone()),
+                        remote_display: active_entry.and_then(|e| e.remote_display.clone()),
+                        pickup_replaces: active_entry.and_then(BlfDialogEntry::pickup_replaces),
+                        note: None,
+                    }),
+                    BlfStatus::Busy => Some(BlfSnapshot {
+                        status: BlfStatus::Busy,
+                        remote_uri: active_entry.and_then(|e| e.remote_uri.clone()),
+                        remote_display: active_entry.and_then(|e| e.remote_display.clone()),
+                        pickup_replaces: None,
+                        note: None,
+                    }),
+                    _ => match &session.presence_outcome {
+                        PresenceLegOutcome::Closed { note } => Some(BlfSnapshot {
+                            status: BlfStatus::Offline,
+                            remote_uri: None,
+                            remote_display: None,
+                            pickup_replaces: None,
+                            note: note
+                                .clone()
+                                .or_else(|| Some("Extension unregistered".to_string())),
+                        }),
+                        PresenceLegOutcome::Open {
+                            dnd: true, note, ..
+                        } => Some(BlfSnapshot {
+                            status: BlfStatus::Busy,
+                            remote_uri: None,
+                            remote_display: None,
+                            pickup_replaces: None,
+                            note: note.clone().or_else(|| Some("Do Not Disturb".to_string())),
+                        }),
+                        PresenceLegOutcome::Open { note, .. } => Some(BlfSnapshot {
+                            status: BlfStatus::Idle,
+                            remote_uri: None,
+                            remote_display: None,
+                            pickup_replaces: None,
+                            note: note.clone(),
+                        }),
+                        PresenceLegOutcome::Unknown
+                        | PresenceLegOutcome::Unsupported { .. }
+                        | PresenceLegOutcome::Unavailable { .. }
+                        | PresenceLegOutcome::OfflineTransient => Some(BlfSnapshot {
+                            status: BlfStatus::Idle,
+                            remote_uri: None,
+                            remote_display: None,
+                            pickup_replaces: None,
+                            note: None,
+                        }),
+                    },
+                }
+            }
+            DialogLegOutcome::Pending => match &session.presence_outcome {
+                PresenceLegOutcome::Closed { note } => Some(BlfSnapshot {
+                    status: BlfStatus::Offline,
+                    remote_uri: None,
+                    remote_display: None,
+                    pickup_replaces: None,
+                    note: note
+                        .clone()
+                        .or_else(|| Some("Extension unregistered".to_string())),
+                }),
+                _ => None,
+            },
+            DialogLegOutcome::Unsupported { detail } => {
+                if session.presence.is_some() {
+                    presence_snapshot(&session.presence_outcome, pres_in_flight, Some(detail))
+                } else {
+                    Some(BlfSnapshot {
+                        status: BlfStatus::Unavailable,
+                        remote_uri: None,
+                        remote_display: None,
+                        pickup_replaces: None,
+                        note: Some(detail.clone()),
+                    })
+                }
+            }
+            DialogLegOutcome::Unavailable { detail } => Some(BlfSnapshot {
+                status: BlfStatus::Unavailable,
+                remote_uri: None,
+                remote_display: None,
+                pickup_replaces: None,
+                note: Some(detail.clone()),
+            }),
+            DialogLegOutcome::OfflineTransient => Some(BlfSnapshot {
+                status: BlfStatus::Offline,
+                remote_uri: None,
+                remote_display: None,
+                pickup_replaces: None,
+                note: None,
+            }),
+        }
+    }
+
+    fn publish_blf_snapshot_if_changed(&mut self, key: &str) {
+        let Some(session) = self.blf_sessions.get_mut(key) else {
+            return;
+        };
+        if session.unsubscribing {
+            return;
+        }
+        let Some(snapshot) = Self::evaluate_blf_snapshot(session) else {
+            return;
+        };
+        if session.last_emitted.as_ref() != Some(&snapshot) {
+            session.last_emitted = Some(snapshot.clone());
+            self.pending_events.push_back(UaEvent::BlfUpdated {
+                target: session.target_uri.clone(),
+                status: snapshot.status,
+                remote_uri: snapshot.remote_uri,
+                remote_display: snapshot.remote_display,
+                pickup_replaces: snapshot.pickup_replaces,
+                note: snapshot.note,
+            });
+        }
+    }
+
+    fn blf_request_uri(target_uri: &SipUri, leg: &PeerSubDialog) -> SipUri {
+        if leg.remote_tag.is_some() {
+            leg.remote_target
                 .clone()
-                .unwrap_or_else(|| session.target_uri.clone())
+                .unwrap_or_else(|| target_uri.clone())
         } else {
-            session.target_uri.clone()
+            target_uri.clone()
         }
     }
 
     fn start_blf_subscribe(
         &mut self,
         key: &str,
+        kind: BlfSubKind,
         expires: u32,
         auth_action: AuthAction,
         now: Instant,
     ) -> Result<(), SipError> {
         let branch = self.next_branch();
         let allow_events = self.allow_events_header();
+        let (event_hdr, accept_hdr) = match kind {
+            BlfSubKind::Dialog => (BLF_EVENT_PACKAGE, BLF_CONTENT_TYPE),
+            BlfSubKind::Presence => (PRESENCE_EVENT_PACKAGE, PRESENCE_ACCEPT_HEADER),
+        };
         let req = {
             let Some(session) = self.blf_sessions.get_mut(key) else {
                 return Ok(());
             };
-            session.cseq = session.cseq.saturating_add(1);
+            let target_uri = session.target_uri.clone();
+            let Some(leg) = session.leg_mut(kind) else {
+                return Ok(());
+            };
+            leg.cseq = leg.cseq.saturating_add(1);
             match auth_action {
-                AuthAction::Reset => session.auth.reset(),
+                AuthAction::Reset => leg.auth.reset(),
                 AuthAction::Keep => {}
                 AuthAction::Retry(status_code, hdr_val) => {
-                    session.auth.record_retry(status_code, hdr_val);
+                    leg.auth.record_retry(status_code, hdr_val);
                 }
             }
-            session.pending_expires = expires;
-            if let Some(old_tx) = session.active_tx.take() {
+            leg.pending_expires = expires;
+            if let Some(old_tx) = leg.active_tx.take() {
                 self.tx_to_blf.remove(&old_tx);
             }
 
-            let request_uri = Self::blf_request_uri(session);
+            let request_uri = Self::blf_request_uri(&target_uri, leg);
             let mut req = SipRequest::new(Method::Subscribe, request_uri);
             req.headers.add(
                 "Via",
@@ -3211,8 +3698,8 @@ impl UserAgent {
                 )
                 .to_string(),
             );
-            if session.remote_tag.is_some() {
-                for route in &session.route_set {
+            if leg.remote_tag.is_some() {
+                for route in &leg.route_set {
                     req.headers
                         .add("Route", NameAddr::new(route.clone()).to_string());
                 }
@@ -3221,41 +3708,39 @@ impl UserAgent {
                 "From",
                 self.config
                     .local_from_name_addr()
-                    .with_tag(session.local_tag.clone())
+                    .with_tag(leg.local_tag.clone())
                     .to_string(),
             );
-            let mut to_addr = NameAddr::new(session.target_uri.clone());
-            if let Some(tag) = &session.remote_tag {
+            let mut to_addr = NameAddr::new(target_uri);
+            if let Some(tag) = &leg.remote_tag {
                 to_addr = to_addr.with_tag(tag.clone());
             }
             req.headers.set("To", to_addr.to_string());
-            req.headers.set("Call-ID", session.call_id.clone());
-            req.headers.set(
-                "CSeq",
-                CSeq::new(session.cseq, Method::Subscribe).to_string(),
-            );
+            req.headers.set("Call-ID", leg.call_id.clone());
+            req.headers
+                .set("CSeq", CSeq::new(leg.cseq, Method::Subscribe).to_string());
             req.headers.set("Max-Forwards", "70");
             req.headers.set(
                 "Contact",
                 NameAddr::new(self.config.contact_uri()).to_string(),
             );
-            req.headers.set("Event", BLF_EVENT_PACKAGE);
-            req.headers.set("Accept", BLF_CONTENT_TYPE);
+            req.headers.set("Event", event_hdr);
+            req.headers.set("Accept", accept_hdr);
             req.headers.set("Expires", expires.to_string());
             req.headers.set("Allow", ALLOW_METHODS);
             req.headers.set("Allow-Events", allow_events);
             req.headers.set("Supported", SUPPORTED_EXTENSIONS);
             req.headers
                 .set("User-Agent", self.config.effective_user_agent());
-            session.auth.apply(&mut req.headers);
+            leg.auth.apply(&mut req.headers);
             req
         };
 
         let tx_id = self.transactions.start_client_transaction(req, now)?;
-        if let Some(session) = self.blf_sessions.get_mut(key) {
-            session.active_tx = Some(tx_id.clone());
+        if let Some(leg) = self.blf_sessions.get_mut(key).and_then(|s| s.leg_mut(kind)) {
+            leg.active_tx = Some(tx_id.clone());
         }
-        self.tx_to_blf.insert(tx_id, key.to_string());
+        self.tx_to_blf.insert(tx_id, (key.to_string(), kind));
         Ok(())
     }
 
@@ -3611,6 +4096,7 @@ impl UserAgent {
                 }
                 TransactionEvent::TransactionTerminated(tx_id) => {
                     self.tx_to_call.remove(&tx_id);
+                    self.tx_to_blf.remove(&tx_id);
                 }
                 TransactionEvent::ProtocolWarning(msg) => {
                     self.pending_events.push_back(UaEvent::ProtocolWarning(msg));
@@ -4743,7 +5229,14 @@ impl UserAgent {
             return;
         }
         if event_pkg == BLF_EVENT_PACKAGE {
-            self.handle_inbound_blf_notify(&tx_id, &request, now);
+            self.handle_inbound_blf_notify(&tx_id, &request, BlfSubKind::Dialog, now);
+            return;
+        }
+        if event_pkg == PRESENCE_EVENT_PACKAGE
+            && (self.config.blf_presence_enabled
+                || self.blf_sessions.values().any(|s| s.presence.is_some()))
+        {
+            self.handle_inbound_blf_notify(&tx_id, &request, BlfSubKind::Presence, now);
             return;
         }
 
@@ -4963,6 +5456,7 @@ impl UserAgent {
         &mut self,
         tx_id: &TransactionId,
         request: &SipRequest,
+        kind: BlfSubKind,
         now: Instant,
     ) {
         let (Ok(call_id), Ok(to), Ok(cseq)) = (
@@ -4989,12 +5483,15 @@ impl UserAgent {
             .blf_sessions
             .iter()
             .find(|(_, s)| {
-                let remote_matches = match (&s.remote_tag, &from_tag) {
+                let Some(leg) = s.leg(kind) else {
+                    return false;
+                };
+                let remote_matches = match (&leg.remote_tag, &from_tag) {
                     (Some(expected), Some(actual)) => expected == actual,
                     (None, _) => true,
                     (Some(_), None) => false,
                 };
-                s.call_id == call_id && s.local_tag == to_tag && remote_matches
+                leg.call_id == call_id && leg.local_tag == to_tag && remote_matches
             })
             .map(|(k, _)| k.clone());
 
@@ -5010,8 +5507,12 @@ impl UserAgent {
         };
 
         let mut local_tag_for_resp = String::new();
-        if let Some(session) = self.blf_sessions.get_mut(&key) {
-            if let Some(prev) = session.remote_cseq {
+        if let Some(leg) = self
+            .blf_sessions
+            .get_mut(&key)
+            .and_then(|s| s.leg_mut(kind))
+        {
+            if let Some(prev) = leg.remote_cseq {
                 if cseq.seq <= prev {
                     self.send_simple_server_response(
                         tx_id,
@@ -5023,14 +5524,16 @@ impl UserAgent {
                     return;
                 }
             }
-            session.remote_cseq = Some(cseq.seq);
-            if session.remote_tag.is_none() {
-                session.remote_tag = from_tag;
+            leg.remote_cseq = Some(cseq.seq);
+            if leg.remote_tag.is_none() {
+                leg.remote_tag = from_tag;
             }
             if let Ok(Some(contact)) = request.contact() {
-                session.remote_target = Some(contact.uri);
+                leg.remote_target = Some(contact.uri);
             }
-            local_tag_for_resp = session.local_tag.clone();
+            leg.error_backoff_step = 0;
+            leg.halted_until_reregister = false;
+            local_tag_for_resp = leg.local_tag.clone();
         }
 
         let media_type = request
@@ -5040,30 +5543,70 @@ impl UserAgent {
             .map(|v| v.trim().to_ascii_lowercase())
             .unwrap_or_default();
 
-        let doc_opt = if request.body.is_empty() {
-            None
+        enum ParsedNotifyBody {
+            Empty,
+            Dialog(DialogInfoDocument),
+            Presence(PidfDocument),
+        }
+
+        let parsed = if request.body.is_empty() {
+            ParsedNotifyBody::Empty
         } else {
-            if !media_type.is_empty() && media_type != BLF_CONTENT_TYPE {
-                self.send_simple_server_response(
-                    tx_id,
-                    request,
-                    415,
-                    "Unsupported Media Type",
-                    now,
-                );
-                return;
-            }
-            match DialogInfoDocument::parse(&request.body) {
-                Ok(doc) => Some(doc),
-                Err(_) => {
-                    self.send_simple_server_response(
-                        tx_id,
-                        request,
-                        400,
-                        "Bad Dialog-Info Body",
-                        now,
-                    );
-                    return;
+            match kind {
+                BlfSubKind::Dialog => {
+                    if !media_type.is_empty() && media_type != BLF_CONTENT_TYPE {
+                        self.send_simple_server_response(
+                            tx_id,
+                            request,
+                            415,
+                            "Unsupported Media Type",
+                            now,
+                        );
+                        return;
+                    }
+                    match DialogInfoDocument::parse(&request.body) {
+                        Ok(doc) => ParsedNotifyBody::Dialog(doc),
+                        Err(_) => {
+                            self.send_simple_server_response(
+                                tx_id,
+                                request,
+                                400,
+                                "Bad Dialog-Info Body",
+                                now,
+                            );
+                            return;
+                        }
+                    }
+                }
+                BlfSubKind::Presence => {
+                    let allowed_ct = media_type.is_empty()
+                        || media_type == PIDF_CONTENT_TYPE
+                        || media_type == XPIDF_CONTENT_TYPE
+                        || media_type == "text/xml"
+                        || media_type == "application/xml";
+                    if !allowed_ct {
+                        self.send_simple_server_response(
+                            tx_id,
+                            request,
+                            415,
+                            "Unsupported Media Type",
+                            now,
+                        );
+                        return;
+                    }
+                    match PidfDocument::parse(&request.body) {
+                        Ok(doc) => ParsedNotifyBody::Presence(doc),
+                        Err(_) => {
+                            self.send_simple_server_response(
+                                tx_id,
+                                request,
+                                400,
+                                "Bad PIDF Body",
+                                now,
+                            );
+                            return;
+                        }
+                    }
                 }
             }
         };
@@ -5073,109 +5616,202 @@ impl UserAgent {
             self.send_uas_response(tx_id, resp, Some(local_tag_for_resp.as_str()), now);
         }
 
-        if let Some(doc) = doc_opt {
-            if let Some(session) = self.blf_sessions.get_mut(&key) {
-                if !session.unsubscribing {
-                    let apply_doc = match doc.state {
-                        DialogInfoState::Full => {
-                            session.last_version = Some(doc.version);
-                            session.dialogs = doc.dialogs;
-                            true
-                        }
-                        DialogInfoState::Partial => {
-                            if session.last_version.is_some_and(|prev| doc.version <= prev) {
-                                false
-                            } else {
+        let sub_state_info = request
+            .headers
+            .get("Subscription-State")
+            .map(parse_subscription_state);
+        let is_terminated = sub_state_info
+            .as_ref()
+            .is_some_and(|(tok, _, _)| tok == "terminated");
+
+        let mut should_publish = false;
+        if let Some(session) = self.blf_sessions.get_mut(&key) {
+            if !session.unsubscribing {
+                match (kind, parsed) {
+                    (BlfSubKind::Dialog, ParsedNotifyBody::Dialog(doc)) => {
+                        let apply_doc = match doc.state {
+                            DialogInfoState::Full => {
                                 session.last_version = Some(doc.version);
-                                for entry in doc.dialogs {
-                                    if !entry.id.is_empty() {
-                                        if let Some(existing) =
-                                            session.dialogs.iter_mut().find(|d| d.id == entry.id)
-                                        {
-                                            *existing = entry;
-                                            continue;
-                                        }
-                                    }
-                                    if session.dialogs.len() < MAX_DIALOG_ENTRIES {
-                                        session.dialogs.push(entry);
-                                    }
-                                }
+                                session.dialogs = doc.dialogs;
                                 true
                             }
-                        }
-                    };
-
-                    if apply_doc {
-                        let (status, active_entry) =
-                            DialogInfoDocument::aggregate_dialogs(&session.dialogs);
-                        let remote_uri = active_entry.and_then(|e| e.remote_uri.clone());
-                        let remote_display = active_entry.and_then(|e| e.remote_display.clone());
-                        let pickup_replaces =
-                            active_entry.and_then(BlfDialogEntry::pickup_replaces);
-                        // Prune terminated entries after aggregation so partial updates stay bounded.
-                        session
-                            .dialogs
-                            .retain(|d| d.state != BlfDialogState::Terminated);
-                        let snapshot = BlfSnapshot {
-                            status,
-                            remote_uri,
-                            remote_display,
-                            pickup_replaces,
+                            DialogInfoState::Partial => {
+                                if session.last_version.is_some_and(|prev| doc.version <= prev) {
+                                    false
+                                } else {
+                                    session.last_version = Some(doc.version);
+                                    for entry in doc.dialogs {
+                                        if !entry.id.is_empty() {
+                                            if let Some(existing) = session
+                                                .dialogs
+                                                .iter_mut()
+                                                .find(|d| d.id == entry.id)
+                                            {
+                                                *existing = entry;
+                                                continue;
+                                            }
+                                        }
+                                        if session.dialogs.len() < MAX_DIALOG_ENTRIES {
+                                            session.dialogs.push(entry);
+                                        }
+                                    }
+                                    true
+                                }
+                            }
                         };
-                        if session.last_emitted.as_ref() != Some(&snapshot) {
-                            session.last_emitted = Some(snapshot.clone());
-                            self.pending_events.push_back(UaEvent::BlfUpdated {
-                                target: session.target_uri.clone(),
-                                status: snapshot.status,
-                                remote_uri: snapshot.remote_uri,
-                                remote_display: snapshot.remote_display,
-                                pickup_replaces: snapshot.pickup_replaces,
-                            });
+                        if apply_doc {
+                            session.dialog_outcome = DialogLegOutcome::Active;
+                            should_publish = true;
                         }
                     }
+                    (BlfSubKind::Dialog, ParsedNotifyBody::Empty) if !is_terminated => {
+                        session.dialog_outcome = DialogLegOutcome::Active;
+                        should_publish = true;
+                    }
+                    (BlfSubKind::Presence, ParsedNotifyBody::Presence(doc)) => {
+                        session.presence_outcome = match doc.basic {
+                            Some(PresenceBasicState::Closed) => {
+                                PresenceLegOutcome::Closed { note: doc.note }
+                            }
+                            Some(PresenceBasicState::Open) => PresenceLegOutcome::Open {
+                                dnd: doc.is_dnd(),
+                                busy_fallback: matches!(
+                                    doc.activity,
+                                    Some(PresenceActivity::OnThePhone | PresenceActivity::Busy)
+                                ),
+                                note: doc.note,
+                            },
+                            None => PresenceLegOutcome::Unknown,
+                        };
+                        should_publish = true;
+                    }
+                    (BlfSubKind::Presence, ParsedNotifyBody::Empty) if !is_terminated => {
+                        session.presence_outcome = PresenceLegOutcome::Unknown;
+                    }
+                    _ => {}
                 }
             }
         }
 
-        if let Some(sub_state) = request.headers.get("Subscription-State") {
-            let (state_tok, expires_opt, reason_opt) = parse_subscription_state(sub_state);
+        if should_publish {
+            self.publish_blf_snapshot_if_changed(&key);
+            if kind == BlfSubKind::Dialog {
+                if let Some(session) = self.blf_sessions.get_mut(&key) {
+                    // Prune terminated entries after emitting snapshot so partial updates stay bounded.
+                    session
+                        .dialogs
+                        .retain(|d| d.state != BlfDialogState::Terminated);
+                }
+            }
+        }
+
+        if let Some((state_tok, expires_opt, reason_opt)) = sub_state_info {
             let is_unsub = self.blf_sessions.get(&key).is_some_and(|s| s.unsubscribing);
             match state_tok.as_str() {
                 "active" | "pending" if !is_unsub => {
                     if let Some(exp) = expires_opt.filter(|&e| e > 0) {
                         let refresh_secs = ((u64::from(exp)) * 4 / 5).max(1);
-                        if let Some(session) = self.blf_sessions.get_mut(&key) {
-                            session.subscribe_due_at =
-                                Some(now + Duration::from_secs(refresh_secs));
+                        if let Some(leg) = self
+                            .blf_sessions
+                            .get_mut(&key)
+                            .and_then(|s| s.leg_mut(kind))
+                        {
+                            leg.subscribe_due_at = Some(now + Duration::from_secs(refresh_secs));
                         }
                     }
                 }
                 "terminated" => {
-                    if is_unsub {
-                        self.remove_blf_session(&key);
-                        return;
-                    }
-                    let rejected_or_missing =
-                        matches!(reason_opt.as_deref(), Some("rejected") | Some("noresource"));
                     let cid = self.next_call_id();
                     let tag = self.next_tag();
+                    let mut remove_session = false;
                     if let Some(session) = self.blf_sessions.get_mut(&key) {
-                        if let Some(old_tx) = session.active_tx.take() {
-                            self.tx_to_blf.remove(&old_tx);
+                        if let Some(leg) = session.leg_mut(kind) {
+                            if let Some(old_tx) = leg.active_tx.take() {
+                                self.tx_to_blf.remove(&old_tx);
+                            }
+                            leg.reset_dialog(cid, tag);
                         }
-                        session.reset_dialog(cid, tag);
-                        if rejected_or_missing {
-                            self.emit_blf_offline_if_needed(&key);
-                            if matches!(self.reg_state, RegistrationState::Registered { .. }) {
-                                if let Some(s) = self.blf_sessions.get_mut(&key) {
-                                    s.subscribe_due_at = Some(now + BLF_TERMINATED_REJECTED_DELAY);
+                        if is_unsub {
+                            remove_session = !session.has_active_leg_or_tx();
+                        } else {
+                            let registered =
+                                matches!(self.reg_state, RegistrationState::Registered { .. });
+                            match reason_opt.as_deref() {
+                                Some("rejected") => {
+                                    if let Some(leg) = session.leg_mut(kind) {
+                                        leg.halted_until_reregister = true;
+                                        leg.subscribe_due_at = None;
+                                    }
+                                    match kind {
+                                        BlfSubKind::Dialog => {
+                                            session.dialog_outcome =
+                                                DialogLegOutcome::Unavailable {
+                                                    detail: "Subscription rejected by PBX"
+                                                        .to_string(),
+                                                };
+                                            session.dialogs.clear();
+                                        }
+                                        BlfSubKind::Presence => {
+                                            session.presence_outcome =
+                                                PresenceLegOutcome::Unavailable {
+                                                    detail: "Subscription rejected by PBX"
+                                                        .to_string(),
+                                                };
+                                        }
+                                    }
+                                }
+                                Some("noresource") => {
+                                    if let Some(leg) = session.leg_mut(kind) {
+                                        if registered {
+                                            let delay = blf_backoff_delay(leg.error_backoff_step);
+                                            leg.error_backoff_step =
+                                                leg.error_backoff_step.saturating_add(1);
+                                            leg.subscribe_due_at = Some(now + delay);
+                                        }
+                                    }
+                                    match kind {
+                                        BlfSubKind::Dialog => {
+                                            session.dialog_outcome =
+                                                DialogLegOutcome::Unavailable {
+                                                    detail: "Extension hint not found on PBX"
+                                                        .to_string(),
+                                                };
+                                            session.dialogs.clear();
+                                        }
+                                        BlfSubKind::Presence => {
+                                            session.presence_outcome =
+                                                PresenceLegOutcome::Unavailable {
+                                                    detail: "Extension hint not found on PBX"
+                                                        .to_string(),
+                                                };
+                                        }
+                                    }
+                                }
+                                Some("giveup") | Some("probation") => {
+                                    if let Some(leg) = session.leg_mut(kind) {
+                                        if registered {
+                                            let delay = blf_backoff_delay(leg.error_backoff_step);
+                                            leg.error_backoff_step =
+                                                leg.error_backoff_step.saturating_add(1);
+                                            leg.subscribe_due_at = Some(now + delay);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    if registered {
+                                        if let Some(leg) = session.leg_mut(kind) {
+                                            leg.subscribe_due_at =
+                                                Some(now + Duration::from_secs(5));
+                                        }
+                                    }
                                 }
                             }
-                        } else if matches!(self.reg_state, RegistrationState::Registered { .. }) {
-                            if let Some(s) = self.blf_sessions.get_mut(&key) {
-                                s.subscribe_due_at = Some(now + Duration::from_secs(5));
-                            }
                         }
+                    }
+                    if remove_session {
+                        self.remove_blf_session(&key);
+                    } else if !is_unsub {
+                        self.publish_blf_snapshot_if_changed(&key);
                     }
                 }
                 _ => {}
@@ -5568,8 +6204,8 @@ impl UserAgent {
             self.handle_mwi_subscribe_final(response, now);
             return;
         }
-        if let Some(blf_key) = self.tx_to_blf.remove(&tx_id) {
-            self.handle_blf_subscribe_final(&blf_key, response, now);
+        if let Some((blf_key, sub_kind)) = self.tx_to_blf.remove(&tx_id) {
+            self.handle_blf_subscribe_final(&blf_key, sub_kind, response, now);
             return;
         }
 
@@ -5636,6 +6272,7 @@ impl UserAgent {
             let expires_at = now + Duration::from_secs(expires as u64);
             self.reg_session.auth.reset();
             self.reg_session.interval_too_brief_retried = false;
+            let was_registered = matches!(self.reg_state, RegistrationState::Registered { .. });
             self.set_registration_state(RegistrationState::Registered {
                 expires_secs: expires,
                 refresh_at,
@@ -5659,20 +6296,26 @@ impl UserAgent {
             }
             let blf_keys = self.blf_order.clone();
             for key in blf_keys {
-                let start_now = self.blf_sessions.get(&key).is_some_and(|s| {
-                    !s.unsubscribing
-                        && s.remote_tag.is_none()
-                        && s.active_tx.is_none()
-                        && s.subscribe_due_at.is_none()
-                });
-                if start_now {
-                    let _ = self.start_blf_subscribe(
-                        &key,
-                        DEFAULT_BLF_EXPIRES_SECS,
-                        AuthAction::Reset,
-                        now,
-                    );
+                if !was_registered {
+                    // Fresh registration: clear ACL/unsupported halts so changes on PBX are picked up once.
+                    if let Some(s) = self.blf_sessions.get_mut(&key) {
+                        if !s.unsubscribing {
+                            if s.dialog.halted_until_reregister {
+                                s.dialog.halted_until_reregister = false;
+                                s.dialog.error_backoff_step = 0;
+                                s.dialog_outcome = DialogLegOutcome::Pending;
+                            }
+                            if let Some(pres) = &mut s.presence {
+                                if pres.halted_until_reregister {
+                                    pres.halted_until_reregister = false;
+                                    pres.error_backoff_step = 0;
+                                    s.presence_outcome = PresenceLegOutcome::Unknown;
+                                }
+                            }
+                        }
+                    }
                 }
+                self.start_blf_legs_if_ready(&key, now);
             }
             return;
         }
@@ -5849,16 +6492,25 @@ impl UserAgent {
         }
     }
 
-    fn handle_blf_subscribe_final(&mut self, key: &str, response: SipResponse, now: Instant) {
+    fn handle_blf_subscribe_final(
+        &mut self,
+        key: &str,
+        kind: BlfSubKind,
+        response: SipResponse,
+        now: Instant,
+    ) {
         let Some((pending_expires, unsubscribing, has_remote_tag, too_brief_retried)) =
-            self.blf_sessions.get_mut(key).map(|s| {
-                s.active_tx = None;
-                (
-                    s.pending_expires,
-                    s.unsubscribing,
-                    s.remote_tag.is_some(),
-                    s.interval_too_brief_retried,
-                )
+            self.blf_sessions.get_mut(key).and_then(|s| {
+                let unsub = s.unsubscribing;
+                s.leg_mut(kind).map(|leg| {
+                    leg.active_tx = None;
+                    (
+                        leg.pending_expires,
+                        unsub,
+                        leg.remote_tag.is_some(),
+                        leg.interval_too_brief_retried,
+                    )
+                })
             })
         else {
             return;
@@ -5873,38 +6525,50 @@ impl UserAgent {
                 .and_then(|v| v.split(';').next()?.trim().parse::<u32>().ok())
                 .unwrap_or(pending_expires);
             if pending_expires == 0 || expires == 0 || unsubscribing {
-                if unsubscribing {
-                    self.remove_blf_session(key);
-                } else {
-                    let cid = self.next_call_id();
-                    let ltag = self.next_tag();
-                    if let Some(s) = self.blf_sessions.get_mut(key) {
-                        s.reset_dialog(cid, ltag);
+                let cid = self.next_call_id();
+                let ltag = self.next_tag();
+                let mut remove_session = false;
+                if let Some(s) = self.blf_sessions.get_mut(key) {
+                    if let Some(leg) = s.leg_mut(kind) {
+                        leg.reset_dialog(cid, ltag);
                     }
-                    self.emit_blf_offline_if_needed(key);
+                    if unsubscribing {
+                        remove_session = !s.has_active_leg_or_tx();
+                    } else if kind == BlfSubKind::Dialog {
+                        s.dialog_outcome = DialogLegOutcome::OfflineTransient;
+                    }
+                }
+                if remove_session {
+                    self.remove_blf_session(key);
+                } else if !unsubscribing {
+                    self.publish_blf_snapshot_if_changed(key);
                 }
                 return;
             }
 
             if let Some(s) = self.blf_sessions.get_mut(key) {
-                s.auth.reset();
-                s.interval_too_brief_retried = false;
-                if s.remote_tag.is_none() {
-                    if let Ok(to) = response.to() {
-                        if let Some(tag) = to.tag {
-                            s.remote_tag = Some(tag);
+                if let Some(leg) = s.leg_mut(kind) {
+                    leg.auth.reset();
+                    leg.interval_too_brief_retried = false;
+                    leg.error_backoff_step = 0;
+                    leg.halted_until_reregister = false;
+                    if leg.remote_tag.is_none() {
+                        if let Ok(to) = response.to() {
+                            if let Some(tag) = to.tag {
+                                leg.remote_tag = Some(tag);
+                            }
+                        }
+                        let routes = extract_record_routes(&response.headers, true);
+                        if !routes.is_empty() {
+                            leg.route_set = routes;
                         }
                     }
-                    let routes = extract_record_routes(&response.headers, true);
-                    if !routes.is_empty() {
-                        s.route_set = routes;
+                    if let Ok(Some(contact)) = response.contact() {
+                        leg.remote_target = Some(contact.uri);
                     }
+                    let refresh_secs = ((u64::from(expires)) * 4 / 5).max(1);
+                    leg.subscribe_due_at = Some(now + Duration::from_secs(refresh_secs));
                 }
-                if let Ok(Some(contact)) = response.contact() {
-                    s.remote_target = Some(contact.uri);
-                }
-                let refresh_secs = ((u64::from(expires)) * 4 / 5).max(1);
-                s.subscribe_due_at = Some(now + Duration::from_secs(refresh_secs));
             }
             return;
         }
@@ -5916,13 +6580,13 @@ impl UserAgent {
                 .and_then(|v| v.split(';').next()?.trim().parse::<u32>().ok())
                 .filter(|v| *v > 0)
             {
-                if let Some(s) = self.blf_sessions.get_mut(key) {
-                    s.interval_too_brief_retried = true;
-                    s.auth.reset_attempts();
+                if let Some(leg) = self.blf_sessions.get_mut(key).and_then(|s| s.leg_mut(kind)) {
+                    leg.interval_too_brief_retried = true;
+                    leg.auth.reset_attempts();
                 }
                 let clamped_exp = min_exp.clamp(MIN_BLF_EXPIRES_SECS, 86_400);
                 if self
-                    .start_blf_subscribe(key, clamped_exp, AuthAction::Keep, now)
+                    .start_blf_subscribe(key, kind, clamped_exp, AuthAction::Keep, now)
                     .is_ok()
                 {
                     return;
@@ -5931,10 +6595,12 @@ impl UserAgent {
         }
 
         if (code == 401 || code == 407) && pending_expires > 0 {
-            let auth_req = self.blf_sessions.get(key).map(|s| {
-                let attempts = s.auth.attempts_for(code);
-                let digest_uri = Self::blf_request_uri(s);
-                (attempts, digest_uri)
+            let auth_req = self.blf_sessions.get(key).and_then(|s| {
+                s.leg(kind).map(|leg| {
+                    let attempts = leg.auth.attempts_for(code);
+                    let digest_uri = Self::blf_request_uri(&s.target_uri, leg);
+                    (attempts, digest_uri)
+                })
             });
             if let Some((attempts, digest_uri)) = auth_req {
                 let can_retry_after_compute = self
@@ -5948,6 +6614,7 @@ impl UserAgent {
                     if self
                         .start_blf_subscribe(
                             key,
+                            kind,
                             pending_expires,
                             AuthAction::Retry(code, hdr_val),
                             now,
@@ -5961,32 +6628,108 @@ impl UserAgent {
         }
 
         if pending_expires == 0 || unsubscribing {
-            if unsubscribing {
-                self.remove_blf_session(key);
-            } else {
-                let cid = self.next_call_id();
-                let ltag = self.next_tag();
-                if let Some(s) = self.blf_sessions.get_mut(key) {
-                    s.reset_dialog(cid, ltag);
+            let cid = self.next_call_id();
+            let ltag = self.next_tag();
+            let mut remove_session = false;
+            if let Some(s) = self.blf_sessions.get_mut(key) {
+                if let Some(leg) = s.leg_mut(kind) {
+                    leg.reset_dialog(cid, ltag);
                 }
+                if unsubscribing {
+                    remove_session = !s.has_active_leg_or_tx();
+                }
+            }
+            if remove_session {
+                self.remove_blf_session(key);
             }
             return;
         }
 
-        // Permanent/transient error on BLF SUBSCRIBE (404, 481, 489, timeout): reset dialog, report
-        // Offline so stale ringing badges clear, and back off retries.
         let _ = has_remote_tag;
+        let detail = format!("{code} {}", response.reason_phrase.trim())
+            .trim()
+            .to_string();
+        let registered = matches!(self.reg_state, RegistrationState::Registered { .. });
         let cid = self.next_call_id();
         let ltag = self.next_tag();
         if let Some(s) = self.blf_sessions.get_mut(key) {
-            s.reset_dialog(cid, ltag);
-        }
-        self.emit_blf_offline_if_needed(key);
-        if matches!(self.reg_state, RegistrationState::Registered { .. }) {
-            if let Some(s) = self.blf_sessions.get_mut(key) {
-                s.subscribe_due_at = Some(now + BLF_ERROR_RETRY_DELAY);
+            if let Some(leg) = s.leg_mut(kind) {
+                leg.reset_dialog(cid, ltag);
+            }
+            match code {
+                // Unsupported event package / method: halt leg until next fresh registration.
+                489 | 501 | 405 => {
+                    if let Some(leg) = s.leg_mut(kind) {
+                        leg.halted_until_reregister = true;
+                        leg.subscribe_due_at = None;
+                    }
+                    match kind {
+                        BlfSubKind::Dialog => {
+                            s.dialog_outcome = DialogLegOutcome::Unsupported { detail };
+                            s.dialogs.clear();
+                        }
+                        BlfSubKind::Presence => {
+                            s.presence_outcome = PresenceLegOutcome::Unsupported { detail };
+                        }
+                    }
+                }
+                // ACL denied by PBX (`allow_subscribe=no` or policy): halt leg until next fresh registration.
+                403 | 603 => {
+                    if let Some(leg) = s.leg_mut(kind) {
+                        leg.halted_until_reregister = true;
+                        leg.subscribe_due_at = None;
+                    }
+                    match kind {
+                        BlfSubKind::Dialog => {
+                            s.dialog_outcome = DialogLegOutcome::Unavailable { detail };
+                            s.dialogs.clear();
+                        }
+                        BlfSubKind::Presence => {
+                            s.presence_outcome = PresenceLegOutcome::Unavailable { detail };
+                        }
+                    }
+                }
+                // Missing hint in subscriber's `subscribe_context`: exponential backoff so PBX logs stay clean.
+                404 | 410 | 604 => {
+                    if let Some(leg) = s.leg_mut(kind) {
+                        if registered {
+                            let delay = blf_backoff_delay(leg.error_backoff_step);
+                            leg.error_backoff_step = leg.error_backoff_step.saturating_add(1);
+                            leg.subscribe_due_at = Some(now + delay);
+                        }
+                    }
+                    match kind {
+                        BlfSubKind::Dialog => {
+                            s.dialog_outcome = DialogLegOutcome::Unavailable { detail };
+                            s.dialogs.clear();
+                        }
+                        BlfSubKind::Presence => {
+                            s.presence_outcome = PresenceLegOutcome::Unavailable { detail };
+                        }
+                    }
+                }
+                // Transient error (408, 480, 481, 5xx, etc.): exponential backoff.
+                _ => {
+                    if let Some(leg) = s.leg_mut(kind) {
+                        if registered {
+                            let delay = blf_backoff_delay(leg.error_backoff_step);
+                            leg.error_backoff_step = leg.error_backoff_step.saturating_add(1);
+                            leg.subscribe_due_at = Some(now + delay);
+                        }
+                    }
+                    match kind {
+                        BlfSubKind::Dialog => {
+                            s.dialog_outcome = DialogLegOutcome::OfflineTransient;
+                            s.dialogs.clear();
+                        }
+                        BlfSubKind::Presence => {
+                            s.presence_outcome = PresenceLegOutcome::OfflineTransient;
+                        }
+                    }
+                }
             }
         }
+        self.publish_blf_snapshot_if_changed(key);
     }
 
     fn handle_invite_final(
@@ -6886,6 +7629,44 @@ impl UserAgent {
             return;
         }
 
+        if let Some((blf_key, sub_kind)) = self.tx_to_blf.remove(&tx_id) {
+            let registered = matches!(self.reg_state, RegistrationState::Registered { .. });
+            let cid = self.next_call_id();
+            let ltag = self.next_tag();
+            let mut remove_session = false;
+            let mut is_unsub = false;
+            if let Some(s) = self.blf_sessions.get_mut(&blf_key) {
+                is_unsub = s.unsubscribing;
+                if let Some(leg) = s.leg_mut(sub_kind) {
+                    leg.reset_dialog(cid, ltag);
+                    if !is_unsub && registered && !leg.halted_until_reregister {
+                        let delay = blf_backoff_delay(leg.error_backoff_step);
+                        leg.error_backoff_step = leg.error_backoff_step.saturating_add(1);
+                        leg.subscribe_due_at = Some(now + delay);
+                    }
+                }
+                if is_unsub {
+                    remove_session = !s.has_active_leg_or_tx();
+                } else {
+                    match sub_kind {
+                        BlfSubKind::Dialog => {
+                            s.dialog_outcome = DialogLegOutcome::OfflineTransient;
+                            s.dialogs.clear();
+                        }
+                        BlfSubKind::Presence => {
+                            s.presence_outcome = PresenceLegOutcome::OfflineTransient;
+                        }
+                    }
+                }
+            }
+            if remove_session {
+                self.remove_blf_session(&blf_key);
+            } else if !is_unsub {
+                self.publish_blf_snapshot_if_changed(&blf_key);
+            }
+            return;
+        }
+
         if let Some((call_id, kind)) = self.tx_to_call.remove(&tx_id) {
             match kind {
                 CallTxKind::Invite | CallTxKind::Bye => {
@@ -7749,7 +8530,8 @@ mod tests {
             registrar,
             "10.0.0.2",
             5060,
-        );
+        )
+        .with_blf_presence(false);
         let mut ua = UserAgent::new(cfg);
 
         let watched = SipUri::parse("sip:1002@pbx.local").unwrap();
@@ -7839,6 +8621,7 @@ mod tests {
                 remote_uri: Some(ruri),
                 remote_display: Some(rdisp),
                 pickup_replaces: Some(rep),
+                note: None,
             } if target == &watched
                 && ruri == "sip:1003@pbx.local"
                 && rdisp == "Charlie"
@@ -7899,6 +8682,7 @@ mod tests {
             UaEvent::BlfUpdated {
                 status: BlfStatus::Busy,
                 pickup_replaces: None,
+                note: None,
                 ..
             }
         )));
@@ -7916,5 +8700,377 @@ mod tests {
         assert_eq!(unsub_req.headers.get("Event"), Some("dialog"));
         assert_eq!(unsub_req.headers.get("Expires"), Some("0"));
         assert_eq!(unsub_req.to().unwrap().tag.as_deref(), Some("blf-srv-tag"));
+    }
+
+    #[test]
+    fn hybrid_blf_presence_tracks_registration_dnd_fallback_and_pbx_acl() {
+        let now = Instant::now();
+        let registrar = SipUri::parse("sip:pbx.local:5060").unwrap();
+        let cfg = UaConfig::new(
+            "1001",
+            "secret1001",
+            "pbx.local",
+            registrar,
+            "10.0.0.2",
+            5060,
+        );
+        assert!(cfg.blf_presence_enabled);
+        let mut ua = UserAgent::new(cfg);
+
+        let watched = SipUri::parse("sip:1002@pbx.local").unwrap();
+        ua.set_blf_targets(vec![watched.clone()], now).unwrap();
+        ua.register(now).unwrap();
+        let SipMessage::Request(reg_req) = SipMessage::parse(&ua.poll_transmit()[0]).unwrap()
+        else {
+            panic!("expected REGISTER");
+        };
+        let mut reg_ok = reg_req.create_response(200, "OK").unwrap();
+        reg_ok.headers.set("Expires", "300");
+        reg_ok
+            .headers
+            .set("To", "<sip:1001@pbx.local>;tag=srv-reg-hyb");
+        ua.receive_message(SipMessage::Response(reg_ok), now);
+
+        // Both Event: presence and Event: dialog SUBSCRIBEs are sent, presence first.
+        let sub_pkts = ua.poll_transmit();
+        assert_eq!(sub_pkts.len(), 2);
+        let SipMessage::Request(pres_sub) = SipMessage::parse(&sub_pkts[0]).unwrap() else {
+            panic!("expected presence SUBSCRIBE");
+        };
+        let SipMessage::Request(dlg_sub) = SipMessage::parse(&sub_pkts[1]).unwrap() else {
+            panic!("expected dialog SUBSCRIBE");
+        };
+        assert_eq!(pres_sub.headers.get("Event"), Some("presence"));
+        assert_eq!(pres_sub.headers.get("Accept"), Some(PRESENCE_ACCEPT_HEADER));
+        assert_eq!(dlg_sub.headers.get("Event"), Some("dialog"));
+
+        for (sub, tag) in [(&pres_sub, "p-tag-1"), (&dlg_sub, "d-tag-1")] {
+            let mut ok = sub.create_response(200, "OK").unwrap();
+            ok.headers.set("Expires", "600");
+            ok.headers
+                .set("To", format!("<sip:1002@pbx.local>;tag={tag}"));
+            ua.receive_message(SipMessage::Response(ok), now);
+        }
+
+        let make_notify =
+            |sub: &SipRequest, srv_tag: &str, cseq: u32, event: &str, ct: &str, body: &[u8]| {
+                let mut n = SipRequest::new(
+                    Method::Notify,
+                    SipUri::parse("sip:1001@10.0.0.2:5060;transport=udp").unwrap(),
+                )
+                .with_body(ct, body.to_vec());
+                n.headers.add(
+                    "Via",
+                    Via::new(
+                        "UDP",
+                        "10.0.0.1:5060",
+                        format!("z9hG4bK-hyb-{srv_tag}-{event}-{cseq}"),
+                    )
+                    .to_string(),
+                );
+                n.headers
+                    .set("From", format!("<sip:1002@pbx.local>;tag={srv_tag}"));
+                n.headers.set("To", sub.headers.get("From").unwrap());
+                n.headers.set("Call-ID", sub.call_id().unwrap());
+                n.headers
+                    .set("CSeq", CSeq::new(cseq, Method::Notify).to_string());
+                n.headers.set("Event", event);
+                n.headers.set("Subscription-State", "active;expires=600");
+                n
+            };
+
+        // Empty dialog-info + PIDF closed -> Offline (unregistered peer).
+        let empty_dlg = br#"<dialog-info version="1" state="full" entity="sip:1002@pbx.local"/>"#;
+        let _ = ua.receive_message(
+            SipMessage::Request(make_notify(
+                &dlg_sub,
+                "d-tag-1",
+                1,
+                "dialog",
+                BLF_CONTENT_TYPE,
+                empty_dlg,
+            )),
+            now,
+        );
+        let _ = ua.poll_transmit();
+        let pidf_closed = br#"<presence entity="sip:1002@pbx.local"><tuple id="1"><status><basic>closed</basic></status></tuple></presence>"#;
+        let evs = ua.receive_message(
+            SipMessage::Request(make_notify(
+                &pres_sub,
+                "p-tag-1",
+                1,
+                "presence",
+                PIDF_CONTENT_TYPE,
+                pidf_closed,
+            )),
+            now,
+        );
+        let _ = ua.poll_transmit();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            UaEvent::BlfUpdated {
+                status: BlfStatus::Offline,
+                note: Some(note),
+                ..
+            } if note == "Extension unregistered"
+        )));
+
+        // Dialog `early` overrides PIDF `closed` so pickup still works.
+        let early_dlg = br#"<dialog-info version="2" state="full" entity="sip:1002@pbx.local"><dialog id="d1" call-id="c1" local-tag="l1" remote-tag="r1" direction="recipient"><state>early</state></dialog></dialog-info>"#;
+        let evs = ua.receive_message(
+            SipMessage::Request(make_notify(
+                &dlg_sub,
+                "d-tag-1",
+                2,
+                "dialog",
+                BLF_CONTENT_TYPE,
+                early_dlg,
+            )),
+            now,
+        );
+        let _ = ua.poll_transmit();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            UaEvent::BlfUpdated {
+                status: BlfStatus::Ringing,
+                pickup_replaces: Some(_),
+                ..
+            }
+        )));
+
+        // Dialog returns to empty + PIDF open -> Idle; PIDF DND -> Busy with note.
+        let term_dlg = br#"<dialog-info version="3" state="full" entity="sip:1002@pbx.local"/>"#;
+        let _ = ua.receive_message(
+            SipMessage::Request(make_notify(
+                &dlg_sub,
+                "d-tag-1",
+                3,
+                "dialog",
+                BLF_CONTENT_TYPE,
+                term_dlg,
+            )),
+            now,
+        );
+        let _ = ua.poll_transmit();
+        let pidf_open = br#"<presence entity="sip:1002@pbx.local"><tuple id="1"><status><basic>open</basic></status></tuple></presence>"#;
+        let evs = ua.receive_message(
+            SipMessage::Request(make_notify(
+                &pres_sub,
+                "p-tag-1",
+                2,
+                "presence",
+                PIDF_CONTENT_TYPE,
+                pidf_open,
+            )),
+            now,
+        );
+        let _ = ua.poll_transmit();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            UaEvent::BlfUpdated {
+                status: BlfStatus::Idle,
+                ..
+            }
+        )));
+
+        let pidf_dnd = br#"<presence entity="sip:1002@pbx.local"><tuple id="1"><status><basic>open</basic></status></tuple><dm:person><rpid:activities><rpid:do-not-disturb/></rpid:activities><dm:note>DND</dm:note></dm:person></presence>"#;
+        let evs = ua.receive_message(
+            SipMessage::Request(make_notify(
+                &pres_sub,
+                "p-tag-1",
+                3,
+                "presence",
+                PIDF_CONTENT_TYPE,
+                pidf_dnd,
+            )),
+            now,
+        );
+        let _ = ua.poll_transmit();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            UaEvent::BlfUpdated {
+                status: BlfStatus::Busy,
+                note: Some(note),
+                ..
+            } if note == "DND"
+        )));
+
+        // 489 Bad Event on presence halts presence leg without dropping dialog Idle.
+        let t_489 = SipUri::parse("sip:1003@pbx.local").unwrap();
+        let t_403 = SipUri::parse("sip:1004@pbx.local").unwrap();
+        let t_404 = SipUri::parse("sip:9999@pbx.local").unwrap();
+        ua.set_blf_targets(
+            vec![watched, t_489.clone(), t_403.clone(), t_404.clone()],
+            now,
+        )
+        .unwrap();
+        let batch = ua.poll_transmit();
+        assert_eq!(batch.len(), 6);
+        let mut parsed_subs = Vec::new();
+        for pkt in batch {
+            let SipMessage::Request(r) = SipMessage::parse(&pkt).unwrap() else {
+                panic!("expected SUBSCRIBE");
+            };
+            parsed_subs.push(r);
+        }
+        let find_sub = |user: &str, ev: &str| {
+            parsed_subs
+                .iter()
+                .find(|r| r.uri.user.as_deref() == Some(user) && r.headers.get("Event") == Some(ev))
+                .unwrap()
+                .clone()
+        };
+
+        // 1003: presence gets 489 (halted), dialog stays Active -> Idle with no presence retries.
+        let s1003_p = find_sub("1003", "presence");
+        let s1003_d = find_sub("1003", "dialog");
+        let _ = ua.receive_message(
+            SipMessage::Response(s1003_p.create_response(489, "Bad Event").unwrap()),
+            now,
+        );
+        let mut ok_1003_d = s1003_d.create_response(200, "OK").unwrap();
+        ok_1003_d.headers.set("Expires", "600");
+        ok_1003_d
+            .headers
+            .set("To", "<sip:1003@pbx.local>;tag=d1003");
+        ua.receive_message(SipMessage::Response(ok_1003_d), now);
+        let mut n1003 = make_notify(
+            &s1003_d,
+            "d1003",
+            1,
+            "dialog",
+            BLF_CONTENT_TYPE,
+            br#"<dialog-info version="1" state="full" entity="sip:1003@pbx.local"/>"#,
+        );
+        n1003.headers.set("From", "<sip:1003@pbx.local>;tag=d1003");
+        let evs = ua.receive_message(SipMessage::Request(n1003), now);
+        let _ = ua.poll_transmit();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            UaEvent::BlfUpdated {
+                target,
+                status: BlfStatus::Idle,
+                ..
+            } if target == &t_489
+        )));
+
+        // 1004: 403 Forbidden -> Unavailable, zero retries even after 200s.
+        let s1004_p = find_sub("1004", "presence");
+        let s1004_d = find_sub("1004", "dialog");
+        let _ = ua.receive_message(
+            SipMessage::Response(s1004_p.create_response(403, "Forbidden").unwrap()),
+            now,
+        );
+        let evs = ua.receive_message(
+            SipMessage::Response(s1004_d.create_response(403, "Forbidden").unwrap()),
+            now,
+        );
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            UaEvent::BlfUpdated {
+                target,
+                status: BlfStatus::Unavailable,
+                note: Some(note),
+                ..
+            } if target == &t_403 && note == "403 Forbidden"
+        )));
+
+        // 9999: 404 Not Found -> Unavailable with exponential backoff (60s -> 120s).
+        let s9999_p = find_sub("9999", "presence");
+        let s9999_d = find_sub("9999", "dialog");
+        let _ = ua.receive_message(
+            SipMessage::Response(s9999_p.create_response(404, "Not Found").unwrap()),
+            now,
+        );
+        let evs = ua.receive_message(
+            SipMessage::Response(s9999_d.create_response(404, "Not Found").unwrap()),
+            now,
+        );
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            UaEvent::BlfUpdated {
+                target,
+                status: BlfStatus::Unavailable,
+                note: Some(note),
+                ..
+            } if target == &t_404 && note == "404 Not Found"
+        )));
+
+        // At +59s neither 1003 presence, 1004, nor 9999 retries.
+        let _ = ua.handle_timeout(now + Duration::from_secs(59));
+        let sent_59 = ua.poll_transmit();
+        assert!(sent_59.iter().all(|p| {
+            let SipMessage::Request(r) = SipMessage::parse(p).unwrap() else {
+                return true;
+            };
+            !matches!(r.uri.user.as_deref(), Some("1004") | Some("9999"))
+                && !(r.uri.user.as_deref() == Some("1003")
+                    && r.headers.get("Event") == Some("presence"))
+        }));
+
+        // At +61s 9999 retries once (step 0 = 60s), while 1004 and 1003 presence remain silent (halted).
+        let _ = ua.handle_timeout(now + Duration::from_secs(61));
+        let sent_61 = ua.poll_transmit();
+        let mut retry_9999_d = None;
+        let mut retry_9999_p = None;
+        for p in &sent_61 {
+            if let Ok(SipMessage::Request(r)) = SipMessage::parse(p) {
+                assert_ne!(
+                    r.uri.user.as_deref(),
+                    Some("1004"),
+                    "403 Forbidden must not retry until fresh registration"
+                );
+                assert!(
+                    !(r.uri.user.as_deref() == Some("1003")
+                        && r.headers.get("Event") == Some("presence")),
+                    "489 Bad Event on presence must halt retries"
+                );
+                if r.uri.user.as_deref() == Some("9999") {
+                    if r.headers.get("Event") == Some("dialog") {
+                        retry_9999_d = Some(r);
+                    } else if r.headers.get("Event") == Some("presence") {
+                        retry_9999_p = Some(r);
+                    }
+                }
+            }
+        }
+        let r_d = retry_9999_d.expect("expected 9999 dialog retry at +61s");
+        let r_p = retry_9999_p.expect("expected 9999 presence retry at +61s");
+        let _ = ua.receive_message(
+            SipMessage::Response(r_d.create_response(404, "Not Found").unwrap()),
+            now + Duration::from_secs(61),
+        );
+        let _ = ua.receive_message(
+            SipMessage::Response(r_p.create_response(404, "Not Found").unwrap()),
+            now + Duration::from_secs(61),
+        );
+
+        // Next 9999 backoff is 120s (so silent at +125s, retries at +182s).
+        let _ = ua.handle_timeout(now + Duration::from_secs(125));
+        let sent_125 = ua.poll_transmit();
+        assert!(sent_125.iter().all(|p| {
+            let SipMessage::Request(r) = SipMessage::parse(p).unwrap() else {
+                return true;
+            };
+            r.uri.user.as_deref() != Some("9999")
+                && !(r.uri.user.as_deref() == Some("1003")
+                    && r.headers.get("Event") == Some("presence"))
+        }));
+        let _ = ua.handle_timeout(now + Duration::from_secs(182));
+        let sent_182 = ua.poll_transmit();
+        assert!(sent_182.iter().any(|p| {
+            let SipMessage::Request(r) = SipMessage::parse(p).unwrap() else {
+                return false;
+            };
+            r.uri.user.as_deref() == Some("9999") && r.headers.get("Event") == Some("dialog")
+        }));
+        assert!(sent_182.iter().all(|p| {
+            let SipMessage::Request(r) = SipMessage::parse(p).unwrap() else {
+                return true;
+            };
+            r.uri.user.as_deref() != Some("1004")
+                && !(r.uri.user.as_deref() == Some("1003")
+                    && r.headers.get("Event") == Some("presence"))
+        }));
     }
 }

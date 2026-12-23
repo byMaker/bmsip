@@ -64,6 +64,9 @@ uint32_t bmsip_client_audio_sample_rate_hz(const BmsipClientHandle *client);
 int32_t bmsip_client_register(const BmsipClientHandle *client);
 int32_t bmsip_client_unregister(const BmsipClientHandle *client);
 int32_t bmsip_client_refresh_voicemail(const BmsipClientHandle *client);
+/* Monitors comma-separated SIP URIs using RFC 4235 `Event: dialog` + companion RFC 3863/4480 `Event: presence` PIDF.
+ * `BlfUpdated` event `detail` uses `"<target_uri>|<status>"` where `<status>` is one of:
+ * `idle`, `ringing`, `busy`, `offline` (unregistered / line offline), or `unavailable` (403/404/no hint). */
 int32_t bmsip_client_set_blf_targets(
     const BmsipClientHandle *client,
     const char *comma_separated_uris

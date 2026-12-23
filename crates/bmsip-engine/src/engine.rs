@@ -805,6 +805,7 @@ impl WorkerCtx {
                     remote_uri,
                     remote_display,
                     pickup_replaces,
+                    note,
                 } => {
                     let target_uri = target.to_string();
                     self.recorder.record(
@@ -812,8 +813,9 @@ impl WorkerCtx {
                         TelemetryCategory::SipRx,
                         None,
                         format!(
-                            "BLF updated target={target_uri} status={status} remote={}",
-                            remote_uri.as_deref().unwrap_or("-")
+                            "BLF updated target={target_uri} status={status} remote={} note={}",
+                            remote_uri.as_deref().unwrap_or("-"),
+                            note.as_deref().unwrap_or("-")
                         ),
                     );
                     self.push_event(EngineEvent::BlfUpdated {
@@ -822,6 +824,7 @@ impl WorkerCtx {
                         remote_uri,
                         remote_display,
                         pickup_replaces,
+                        note,
                     });
                 }
                 UaEvent::IncomingCall {

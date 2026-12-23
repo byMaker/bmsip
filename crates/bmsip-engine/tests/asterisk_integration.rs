@@ -3715,7 +3715,7 @@ fn live_asterisk_blf_dialog_subscription_and_directed_pickup() {
     // Phase 2: 1003 calls 1002 again and 1002 answers -> 1001 sees Busy -> hangup -> Idle.
     eng_1003
         .send_command(EngineCommand::Dial {
-            target_uri: target_1002,
+            target_uri: target_1002.clone(),
         })
         .unwrap();
     let call_1002_ans = match wait_for_engine_event(&eng_1002, Duration::from_secs(5), |e| {
@@ -3827,6 +3827,79 @@ fn live_asterisk_blf_dialog_subscription_and_directed_pickup() {
         ))
         .is_some(),
         "expected normal caller CANCEL to report answered_elsewhere=false on 1002"
+    );
+
+    // Phase 4: Companion Event: presence (PIDF) reports unregistered hint 1004 as Offline,
+    // transitions to Idle on register and back to Offline on unregister, and reports missing hint
+    // 9999 as Unavailable (404 Not Found).
+    let target_1004 = SipUri::parse(&format!("sip:1004@{asterisk_addr}")).unwrap();
+    let target_9999 = SipUri::parse(&format!("sip:9999@{asterisk_addr}")).unwrap();
+    let t1004_str = target_1004.to_string();
+    let t9999_str = target_9999.to_string();
+    eng_1001
+        .send_command(EngineCommand::SetBlfTargets {
+            targets: vec![target_1002, target_1004, target_9999],
+        })
+        .unwrap();
+
+    assert!(
+        wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
+            e,
+            EngineEvent::BlfUpdated {
+                target_uri,
+                status: bmsip_engine::BlfStatus::Unavailable,
+                ..
+            } if target_uri == &t9999_str
+        ))
+        .is_some(),
+        "expected missing hint 9999 to report BlfStatus::Unavailable (404)"
+    );
+    assert!(
+        wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
+            e,
+            EngineEvent::BlfUpdated {
+                target_uri,
+                status: bmsip_engine::BlfStatus::Offline,
+                ..
+            } if target_uri == &t1004_str
+        ))
+        .is_some(),
+        "expected unregistered hint 1004 to report BlfStatus::Offline via PIDF closed"
+    );
+
+    let eng_1004 = spawn_user("1004", "secret1004");
+    assert!(
+        wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
+            e,
+            EngineEvent::BlfUpdated {
+                target_uri,
+                status: bmsip_engine::BlfStatus::Idle,
+                ..
+            } if target_uri == &t1004_str
+        ))
+        .is_some(),
+        "expected newly registered hint 1004 to report BlfStatus::Idle via PIDF open"
+    );
+
+    eng_1004.send_command(EngineCommand::Unregister).unwrap();
+    let _ = wait_for_engine_event(&eng_1004, Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            EngineEvent::RegistrationChanged(bmsip_core::dialog::RegistrationState::Unregistered)
+        )
+    });
+    let _ = eng_1004.shutdown();
+    assert!(
+        wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
+            e,
+            EngineEvent::BlfUpdated {
+                target_uri,
+                status: bmsip_engine::BlfStatus::Offline,
+                ..
+            } if target_uri == &t1004_str
+        ))
+        .is_some(),
+        "expected unregistered hint 1004 to return to BlfStatus::Offline"
     );
 
     let _ = eng_1001.shutdown();

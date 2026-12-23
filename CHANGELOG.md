@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-12-23
+
+### Added
+- **Hybrid BLF + Presence (`Event: dialog` + `Event: presence`, RFC 3856 / 3863 / 4480) & ACL-Aware Backoff (`bmsip-core`, `bmsip-engine`, `bmsip-ffi`, `bmsip-cli`):**
+  - Added zero-dependency `bmsip_core::sip::pidf` parser (`PidfDocument`, `PresenceBasicState`, `PresenceActivity`, `PRESENCE_EVENT_PACKAGE`, `PIDF_CONTENT_TYPE`, `XPIDF_CONTENT_TYPE`, `PRESENCE_ACCEPT_HEADER`, `MAX_PIDF_BYTES`) supporting RFC 3863 PIDF, RPID / Asterisk `ep:activities`, `<dm:note>` DND detection, multi-tuple aggregation, and legacy `application/xpidf+xml`.
+  - Added companion `Event: presence` subscriptions alongside RFC 4235 `Event: dialog` for watched BLF targets (`UaConfig::blf_presence_enabled`, default `true`; `.with_blf_presence(bool)` on `UaConfig` and `EngineConfig`), advertising `presence` in `Allow-Events` when enabled.
+  - Added `BlfStatus::Unavailable` (`"unavailable"`) for PBX-denied or missing-hint subscriptions (`403`, `404`, `410`, `603`, `604`, `Subscription-State: terminated;reason=rejected|noresource`) and `note: Option<String>` on `UaEvent::BlfUpdated` and `EngineEvent::BlfUpdated`.
+  - Implemented RFC 6665 retry/backoff handling per subscription leg: `489`/`501`/`405` on `presence` halts only the `presence` leg and falls back silently to pure `Event: dialog`; `403`/`603`/`rejected` halts retries until the next fresh registration; `404`/`noresource` and transient errors apply exponential backoff (`60s -> 120s -> 300s -> 900s`).
+  - Re-exported `PidfDocument`, `PresenceActivity`, and `PresenceBasicState` from `bmsip-engine`, logged `note` in Flight Recorder and `bmsip-cli`, documented `unavailable` in [`bmsip.h`](crates/bmsip-ffi/include/bmsip.h), and extended Asterisk live integration coverage for unregistered (`Offline`) vs registered (`Idle`) hints and missing hints (`Unavailable`).
+
+### Documentation
+- Synchronized `Cargo.toml`, `CHANGELOG.md`, `README.md`, `ARCHITECTURE.md`, and `docs/SDK_GUIDE.md` to `0.20.0`.
+
 ## [0.19.0] - 2026-12-03
 
 ### Added

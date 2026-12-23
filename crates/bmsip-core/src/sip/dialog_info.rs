@@ -44,7 +44,7 @@ pub enum BlfDialogState {
     Terminated,
 }
 
-/// High-level Busy Lamp Field indicator derived from one or more active dialogs.
+/// High-level Busy Lamp Field indicator derived from one or more active dialogs and companion presence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BlfStatus {
     Idle,
@@ -52,6 +52,8 @@ pub enum BlfStatus {
     Busy,
     #[default]
     Offline,
+    /// PBX denied or rejected subscription (`403`, `404` missing hint in `subscribe_context`, `603`, `rejected`/`noresource`).
+    Unavailable,
 }
 
 impl BlfStatus {
@@ -62,6 +64,7 @@ impl BlfStatus {
             Self::Ringing => "ringing",
             Self::Busy => "busy",
             Self::Offline => "offline",
+            Self::Unavailable => "unavailable",
         }
     }
 }
@@ -198,7 +201,7 @@ impl PendingDialog {
     }
 }
 
-fn strip_xml_ns(name: &str) -> &str {
+pub(crate) fn strip_xml_ns(name: &str) -> &str {
     match name.rsplit_once(':') {
         Some((_, local)) => local,
         None => name,
@@ -435,7 +438,7 @@ fn parse_dialog_info_xml(raw: &str) -> Result<DialogInfoDocument, SipError> {
     Ok(doc)
 }
 
-fn find_tag_end(text: &str, mut idx: usize) -> Option<usize> {
+pub(crate) fn find_tag_end(text: &str, mut idx: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut quote: Option<u8> = None;
     while idx < bytes.len() {
@@ -459,14 +462,14 @@ fn find_tag_end(text: &str, mut idx: usize) -> Option<usize> {
     None
 }
 
-fn split_tag_name_and_attrs(tag_body: &str) -> (&str, &str) {
+pub(crate) fn split_tag_name_and_attrs(tag_body: &str) -> (&str, &str) {
     match tag_body.find(|c: char| c.is_ascii_whitespace()) {
         Some(idx) => (&tag_body[..idx], tag_body[idx..].trim_start()),
         None => (tag_body, ""),
     }
 }
 
-fn parse_xml_attributes(mut input: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_xml_attributes(mut input: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     loop {
         input = input.trim_start();
@@ -493,7 +496,7 @@ fn parse_xml_attributes(mut input: &str) -> Vec<(String, String)> {
     out
 }
 
-fn unescape_xml(input: &str) -> String {
+pub(crate) fn unescape_xml(input: &str) -> String {
     if !input.contains('&') {
         return input.to_string();
     }

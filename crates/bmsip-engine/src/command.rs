@@ -60,6 +60,12 @@ impl EngineConfig {
         self
     }
 
+    /// Enables or disables companion `Event: presence` (RFC 3863/4480 PIDF) subscriptions for BLF targets.
+    pub fn with_blf_presence(mut self, enabled: bool) -> Self {
+        self.ua_config = self.ua_config.with_blf_presence(enabled);
+        self
+    }
+
     /// Registers an [`AudioCodecFactory`] in `codec_registry` without changing the advertised SDP order.
     pub fn register_codec(&mut self, factory: Arc<dyn AudioCodecFactory>) {
         self.codec_registry.register(factory);
@@ -166,6 +172,7 @@ pub enum EngineEvent {
         remote_uri: Option<String>,
         remote_display: Option<String>,
         pickup_replaces: Option<ReplacesHeader>,
+        note: Option<String>,
     },
     OutboundCallStarted {
         call_id: String,

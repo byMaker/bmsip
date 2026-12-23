@@ -1160,12 +1160,14 @@ fn log_engine_event(ev: &EngineEvent) {
             remote_uri,
             remote_display,
             pickup_replaces,
+            note,
         } => {
             eprintln!(
-                "[bmsip] blf: target={target_uri} status={status} remote={} display={} replaces={}",
+                "[bmsip] blf: target={target_uri} status={status} remote={} display={} replaces={} note={}",
                 remote_uri.as_deref().unwrap_or("-"),
                 remote_display.as_deref().unwrap_or("-"),
-                pickup_replaces.is_some()
+                pickup_replaces.is_some(),
+                note.as_deref().unwrap_or("-")
             );
         }
         EngineEvent::OutboundCallStarted { call_id } => {

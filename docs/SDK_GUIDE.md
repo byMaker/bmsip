@@ -108,7 +108,7 @@ let engine_cfg = engine_cfg
 | `ExportTelemetry { call_id }` | Emits `EngineEvent::TelemetryExported` with global or per-call JSON trace |
 | `Shutdown` | Performs a best-effort graceful `BYE`/`CANCEL` (for active calls) and `REGISTER` (`Expires: 0`, if registered) flush, then terminates the worker thread and emits `EngineEvent::Stopped` |
 | `RefreshVoicemail` | Forces an immediate RFC 6665 `SUBSCRIBE` (`Event: message-summary`) refresh when MWI subscription mode is `Solicited` or `Auto` |
-| `SetBlfTargets { targets }` | Replaces the active set of RFC 4235 BLF (`Event: dialog`) peer URIs to monitor (`<= 64` targets), subscribing on registration and sending `Expires: 0` for removed peers |
+| `SetBlfTargets { targets }` | Replaces the active set of RFC 4235 BLF (`Event: dialog`) + optional companion RFC 3856/3863/4480 (`Event: presence` PIDF) peer URIs to monitor (`<= 64` targets), subscribing on registration, applying RFC 6665 halt/backoff on `403`/`404`/`489`, and sending `Expires: 0` for removed peers |
 
 #### Inbound `EngineEvent` Variants
 
@@ -116,7 +116,7 @@ Drain events with `engine.try_recv_event()`, `engine.recv_event_timeout(timeout)
 
 - `RegistrationChanged(RegistrationState)`
 - `VoicemailUpdated { messages_waiting, message_account, new_messages, old_messages, urgent_new, urgent_old }`
-- `BlfUpdated { target_uri, status, remote_uri, remote_display, pickup_replaces }`
+- `BlfUpdated { target_uri, status, remote_uri, remote_display, pickup_replaces, note }` (`status` is `Idle`, `Ringing`, `Busy`, `Offline`, or `Unavailable` when denied / missing hint on PBX; `note` carries optional PIDF note, DND text, or PBX rejection reason)
 - `OutboundCallStarted { call_id }`
 - `IncomingCall { call_id, from, to }`
 - `CallRinging { call_id, status_code }`
