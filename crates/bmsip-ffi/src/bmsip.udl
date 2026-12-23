@@ -43,6 +43,8 @@ enum FfiEventKind {
     "CallTransferRequested",
     "TransferStatus",
     "DtmfReceived",
+    "MessageStatus",
+    "MessageReceived",
     "CallTerminated",
     "Suspended",
     "Resumed",
@@ -145,6 +147,9 @@ interface BmsipClient {
 
     [Throws=FfiError]
     void send_info_dtmf(string call_id, string digit, u32 duration_ms);
+
+    [Throws=FfiError]
+    void send_message(string message_id, string target_uri, string body);
 
     [Throws=FfiError]
     void notify_network_changed(string bind_ip, u16 sip_port);

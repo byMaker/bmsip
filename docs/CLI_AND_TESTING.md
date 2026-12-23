@@ -106,7 +106,27 @@ bmsip-cli mwi \
 
 Registers with `NullAudioPort` using RFC 3842 / RFC 6665 `Event: message-summary` (`--mode auto` by default), captures immediate unsolicited `NOTIFY` updates right after `REGISTER` or issues `SUBSCRIBE`, and prints human-readable or `--json` voicemail counts before cleanly unsubscribing and unregistering. Pass `--watch` (with `--wait-ms 0` to wait until `Ctrl+C`) to stream live mailbox updates.
 
-### 1.4 `analyze` — Standalone WAV DSP Inspector
+### 1.4 `message` — RFC 3428 SIP `MESSAGE` Sender
+
+```bash
+bmsip-cli message \
+  -s, --server <host:port> \
+  -u, --user <username> \
+  [-p, --password <password>] \
+  --target <sip_uri_or_ext> \
+  --text <utf8_body> \
+  [--domain <domain>] \
+  [--transport udp|tcp|tls] \
+  [--tls-ca <path>] \
+  [--tls-server-name <hostname>] \
+  [--tls-insecure] \
+  [--wait-reply-secs <sec>] \
+  [-v | -q]
+```
+
+Registers with `NullAudioPort`, sends an out-of-dialog RFC 3428 `MESSAGE` (`text/plain; charset=UTF-8`), waits for `MessageStatus` (`200 OK` Delivered or `202 Accepted` exit `0`; `Failed` or timeout exit `1`), and optionally listens `--wait-reply-secs` seconds for an inbound reply before cleanly unregistering.
+
+### 1.5 `analyze` — Standalone WAV DSP Inspector
 
 ```bash
 bmsip-cli analyze --wav <path> [--tone-hz <hz>] [-v | -q]
@@ -121,7 +141,7 @@ Inspects any mono 16-bit WAV file (`crates/bmsip-cli/src/analyzer.rs`) and repor
 - RMS & peak amplitude (`dBFS`), DC offset, clipped sample count (`>= 32000`)
 - Detected dominant frequency via Goertzel/DFT + zero-crossing analysis and quadrature SNR (`dB`) vs `--tone-hz` (or speech-to-pause noise floor ratio when `--tone-hz` is omitted)
 
-### 1.5 `selftest` — Single-PBX 7-Scenario Echo Benchmark
+### 1.6 `selftest` — Single-PBX 7-Scenario Echo Benchmark
 
 ```bash
 docker compose exec -T dev cargo run -q -p bmsip-cli -- selftest \
@@ -140,7 +160,7 @@ Executes 7 automated calls against extension `601` (`Echo()`):
 
 Each case enforces zero mid-stream dropouts, frequency accuracy within 10%, and `SNR >= 12.0 dB`.
 
-### 1.6 `interop` — Unified 3-Server Benchmark
+### 1.7 `interop` — Unified 3-Server Benchmark
 
 ```bash
 docker compose exec -T dev cargo run -q -p bmsip-cli -- interop \
@@ -174,4 +194,4 @@ All verification commands run inside `dev`:
 - **Unit, Simulation & Mutation Fuzz Tests (`bmsip-core`):** SIP/SDP parsers (`a=rtcp:`, `a=rtcp-mux`, strict `1*DIGIT` / duplicate `Content-Length`), MD5/SHA-256 Digest auth, RFC 3261 transaction timers (`Via sent-by` keys) under loss/duplication (`tests/rfc_simulation.rs`), dialog/handover/call-control FSMs (`100rel` retransmits/`504`, `491` glare backoff, `Replaces`, delayed SDP offer) (`tests/dialog_simulation.rs`), and 4,000-iteration deterministic parser mutation stress testing.
 - **Media Unit & Fuzz Tests (`bmsip-media`):** G.711 zero codes, ITU-T G.722 lowband/highband unity-gain roundtrip, Opus TOC/`fmtp`/mic-conditioning, custom `CodecRegistry` resampling, RFC 4733 DTMF deduplication, RFC 3389 Comfort Noise (`CN` PT 13) SID DTX synthesis, RTCP stats & RFC 3550 A.1 seq/SSRC probation, adaptive jitter PLC crossfade, and 4,000-iteration zero-copy RTP/RTCP/codec fuzzing.
 - **FFI & C ABI Tests (`bmsip-ffi`):** `bmsip.udl` API parity (`udl_schema_matches_rust_sdk_surface`), C99 compilation checks with `gcc -std=c99 -Wall -Wextra -Werror` on `include/bmsip.h` and `bindings/c/minimal_phone.c`, plus live Asterisk call, hold/resume, IPv6 resolution, and `bmsip_client_set_active_call` verification (`tests/ffi_integration.rs`).
-- **Live PBX, Transport, SRTP, Routing & Custom Plugin Integration Tests (`bmsip-engine`):** Tests in `crates/bmsip-engine/tests/asterisk_integration.rs` covering `REGISTER`/`INVITE`/`BYE`, `PCMU` Echo, `Opus 48 kHz` Echo, `Suspend`/`Resume` + Black-Box JSON, FreeSWITCH `407`/Echo + Kamailio P2P, G.722 Echo across Asterisk/FreeSWITCH, live FreeSWITCH `G.722 (5500 Hz) <-> Opus (48 kHz)` transcoded high-band QMF verification, multi-call hold focus + `SetActiveCall` + spoofed RTP source rejection, external custom `L16/16000` codec plugin calls routed via Kamailio, direct peer symmetric SIP routing + bounded/48 kHz audio ports, live Call Hold / Resume (`re-INVITE` `a=sendonly`/`a=sendrecv`), live early media `183 Session Progress` + SIP `INFO` DTMF, live SIP over TCP (`asterisk:5060`, `freeswitch:5060`) & TLS (`asterisk:5061`) Echo calls, P2P strict-CA + mTLS + untrusted-CA rejection, live Asterisk TLS + SDES-SRTP (`res_srtp.so`) encrypted Echo call, RFC 4568 §8 TLS enforcement + non-blocking TCP connect + P2P verified TLS + SDES-SRTP Hold/Resume/DTMF call, same-port `NetworkChanged` handover with `pending_rtp_sockets`, panic-isolated worker recovery (`EngineEvent::Stopped` + `EngineError::ChannelClosed`), `Suspend` timer pause + graceful `Shutdown` `BYE`/un-`REGISTER` flush, MWI (`SUBSCRIBE`/`NOTIFY`), and live Asterisk RFC 4235 BLF `Event: dialog` (`Idle -> Ringing -> Directed Pickup **1002 -> Busy -> Idle`). (`asterisk` `pjsip.conf` enforces `max_contacts=1` with `remove_existing=yes`; `freeswitch.xml` enables `media_mix_inbound_outbound_codecs` for cross-codec bridging.)
+- **Live PBX, Transport, SRTP, Routing & Custom Plugin Integration Tests (`bmsip-engine`):** Tests in `crates/bmsip-engine/tests/asterisk_integration.rs` covering `REGISTER`/`INVITE`/`BYE`, `PCMU` Echo, `Opus 48 kHz` Echo, `Suspend`/`Resume` + Black-Box JSON, FreeSWITCH `407`/Echo + Kamailio P2P, G.722 Echo across Asterisk/FreeSWITCH, live FreeSWITCH `G.722 (5500 Hz) <-> Opus (48 kHz)` transcoded high-band QMF verification, multi-call hold focus + `SetActiveCall` + spoofed RTP source rejection, external custom `L16/16000` codec plugin calls routed via Kamailio, direct peer symmetric SIP routing + bounded/48 kHz audio ports, live Call Hold / Resume (`re-INVITE` `a=sendonly`/`a=sendrecv`), live early media `183 Session Progress` + SIP `INFO` DTMF, live SIP over TCP (`asterisk:5060`, `freeswitch:5060`) & TLS (`asterisk:5061`) Echo calls, P2P strict-CA + mTLS + untrusted-CA rejection, live Asterisk TLS + SDES-SRTP (`res_srtp.so`) encrypted Echo call, RFC 4568 §8 TLS enforcement + non-blocking TCP connect + P2P verified TLS + SDES-SRTP Hold/Resume/DTMF call, same-port `NetworkChanged` handover with `pending_rtp_sockets`, panic-isolated worker recovery (`EngineEvent::Stopped` + `EngineError::ChannelClosed`), `Suspend` timer pause + graceful `Shutdown` `BYE`/un-`REGISTER` flush, MWI (`SUBSCRIBE`/`NOTIFY`), live Asterisk RFC 4235 BLF `Event: dialog` (`Idle -> Ringing -> Directed Pickup **1002 -> Busy -> Idle`), and live Asterisk RFC 3428 SIP `MESSAGE` UTF-8 exchange + reply + `404` error handling via `[messages]` (`message_context=messages`). (`asterisk` `pjsip.conf` enforces `max_contacts=1` with `remove_existing=yes`; `freeswitch.xml` enables `media_mix_inbound_outbound_codecs` for cross-codec bridging.)

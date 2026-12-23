@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! MODULE_CONTRACT: Linux CLI SIP endpoint (`bmsip-cli`) built on `bmsip-engine` supporting `call`, `listen`, `mwi`, `analyze`, `selftest`, and `interop`.
+//! MODULE_CONTRACT: Linux CLI SIP endpoint (`bmsip-cli`) built on `bmsip-engine` supporting `call`, `listen`, `mwi`, `message`, `analyze`, `selftest`, and `interop`.
 //! INVARIANTS: `#![forbid(unsafe_code)]`; uses only `bmsip-engine` public API; zero `.unwrap()`/`.expect()` outside tests; POSIX/GNU exit codes (`0` success, `1` runtime/test failure, `2` CLI usage error, `130` interrupted by `SIGINT`/`SIGTERM`).
-//! RFC_REFS: RFC 3261, RFC 3550, RFC 3842, RFC 4733, RFC 6665.
+//! RFC_REFS: RFC 3261, RFC 3428, RFC 3550, RFC 3842, RFC 4733, RFC 6665.
 
 mod analyzer;
 mod live_audio;
@@ -12,7 +12,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use bmsip_engine::bmsip_core::dialog::{MwiMode, RegistrationState, UaConfig};
+use bmsip_engine::bmsip_core::dialog::{
+    MessageDeliveryStatus, MwiMode, RegistrationState, UaConfig,
+};
 use bmsip_engine::bmsip_core::sdp::{RtpCodec, SrtpMode};
 use bmsip_engine::bmsip_core::sip::{SipTransport, SipUri};
 use bmsip_engine::bmsip_media::{DtmfDigit, WavPcm16};
@@ -300,11 +302,28 @@ struct InteropCliArgs {
     verbosity: Verbosity,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct MessageCliArgs {
+    server: String,
+    domain: Option<String>,
+    user: String,
+    password: String,
+    target: String,
+    text: String,
+    transport: SipTransport,
+    tls_ca: Option<String>,
+    tls_server_name: Option<String>,
+    tls_insecure: bool,
+    wait_reply_secs: u64,
+    verbosity: Verbosity,
+}
+
 #[derive(Debug, PartialEq)]
 enum CliCommand {
     Call(CallCliArgs),
     Listen(ListenCliArgs),
     Mwi(MwiCliArgs),
+    Message(MessageCliArgs),
     Analyze(AnalyzeCliArgs),
     Selftest(SelftestCliArgs),
     Interop(InteropCliArgs),
@@ -342,6 +361,7 @@ const USAGE_TOP: &str = concat!(
     "  call       Place an outbound SIP call (WAV tone/clip or live audio)\n",
     "  listen     Register and auto-answer an incoming SIP call\n",
     "  mwi        Inspect or watch voicemail MWI counts (RFC 3842 / RFC 6665)\n",
+    "  message    Send an out-of-dialog SIP MESSAGE (RFC 3428) and wait for status\n",
     "  analyze    Run standalone DSP audio quality inspection on a mono WAV file\n",
     "  selftest   Run 7 echo audio benchmarks against a SIP server\n",
     "  interop    Run 12-scenario suite across Asterisk, FreeSWITCH, and Kamailio\n\n",
@@ -441,6 +461,28 @@ const USAGE_MWI: &str = concat!(
     "  -h, --help                    Print this help message"
 );
 
+const USAGE_MESSAGE: &str = concat!(
+    "bmsip-cli message — Send an out-of-dialog SIP MESSAGE (RFC 3428)\n\n",
+    "USAGE:\n",
+    "  bmsip-cli message -s <host:port> -u <user> [-p <pass>] --target <sip_uri> --text <msg> [OPTIONS]\n\n",
+    "REQUIRED:\n",
+    "  -s, --server <host:port>      SIP registrar host[:port] (alias: --registrar)\n",
+    "  -u, --user <user>             SIP username (alias: --username)\n",
+    "  -p, --password <pass>         SIP password (or set BMSIP_PASSWORD)\n",
+    "      --target <sip_uri>        Destination SIP URI or extension\n",
+    "      --text <msg>              UTF-8 text body (text/plain; charset=UTF-8)\n\n",
+    "OPTIONS:\n",
+    "      --domain <domain>         Override SIP domain (defaults to server host)\n",
+    "      --transport <proto>       SIP transport: udp (default), tcp, or tls\n",
+    "      --tls-ca <path>           PEM CA bundle for TLS server verification\n",
+    "      --tls-server-name <host>  Explicit TLS SNI / certificate hostname\n",
+    "      --tls-insecure            Disable TLS certificate verification (lab only)\n",
+    "      --wait-reply-secs <sec>   Wait N seconds for incoming reply MESSAGE (default: 0)\n",
+    "  -v, --verbose                 Log engine events to stderr\n",
+    "  -q, --quiet                   Suppress informational stdout messages\n",
+    "  -h, --help                    Print this help message"
+);
+
 const USAGE_ANALYZE: &str = concat!(
     "bmsip-cli analyze — Standalone mono 16-bit WAV DSP quality inspector\n\n",
     "USAGE:\n",
@@ -488,6 +530,7 @@ fn usage_for_subcommand(subcommand: &str) -> Option<&'static str> {
         "call" => Some(USAGE_CALL),
         "listen" => Some(USAGE_LISTEN),
         "mwi" => Some(USAGE_MWI),
+        "message" => Some(USAGE_MESSAGE),
         "analyze" => Some(USAGE_ANALYZE),
         "selftest" => Some(USAGE_SELFTEST),
         "interop" => Some(USAGE_INTEROP),
@@ -887,6 +930,92 @@ fn parse_mwi_args(
     }))
 }
 
+fn parse_message_args(
+    args: &[String],
+    initial_verbosity: Verbosity,
+    env_password: Option<&str>,
+) -> Result<ParseOutcome<MessageCliArgs>, CliError> {
+    let mut server: Option<String> = None;
+    let mut domain: Option<String> = None;
+    let mut user: Option<String> = None;
+    let mut password: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut text: Option<String> = None;
+    let mut transport = SipTransport::Udp;
+    let mut tls_ca: Option<String> = None;
+    let mut tls_server_name: Option<String> = None;
+    let mut tls_insecure = false;
+    let mut wait_reply_secs: u64 = 0;
+    let mut verbosity = initial_verbosity;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(ParseOutcome::Help(USAGE_MESSAGE)),
+            "-q" | "--quiet" => verbosity.set_quiet(),
+            "-v" | "--verbose" => verbosity.set_verbose(),
+            "-s" | "--server" | "--registrar" => {
+                server = Some(next_arg_value(args, &mut i, "--server", "message")?)
+            }
+            "--domain" => domain = Some(next_arg_value(args, &mut i, "--domain", "message")?),
+            "-u" | "--user" | "--username" => {
+                user = Some(next_arg_value(args, &mut i, "--user", "message")?)
+            }
+            "-p" | "--password" => {
+                password = Some(next_arg_value(args, &mut i, "--password", "message")?)
+            }
+            "--target" => target = Some(next_arg_value(args, &mut i, "--target", "message")?),
+            "--text" => text = Some(next_arg_value(args, &mut i, "--text", "message")?),
+            "--transport" => {
+                let val = next_arg_value(args, &mut i, "--transport", "message")?;
+                transport =
+                    parse_transport_arg(&val).map_err(|e| CliError::usage(Some("message"), e))?;
+            }
+            "--tls-ca" => tls_ca = Some(next_arg_value(args, &mut i, "--tls-ca", "message")?),
+            "--tls-server-name" => {
+                tls_server_name = Some(next_arg_value(
+                    args,
+                    &mut i,
+                    "--tls-server-name",
+                    "message",
+                )?)
+            }
+            "--tls-insecure" => tls_insecure = true,
+            "--wait-reply-secs" => {
+                let raw = next_arg_value(args, &mut i, "--wait-reply-secs", "message")?;
+                wait_reply_secs = raw.parse::<u64>().map_err(|_| {
+                    CliError::usage(
+                        Some("message"),
+                        format!("invalid --wait-reply-secs '{raw}'"),
+                    )
+                })?;
+            }
+            other => {
+                return Err(CliError::usage(
+                    Some("message"),
+                    format!("unknown argument '{other}'"),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(ParseOutcome::Run(MessageCliArgs {
+        server: server.ok_or_else(|| CliError::usage(Some("message"), "missing --server"))?,
+        domain,
+        user: user.ok_or_else(|| CliError::usage(Some("message"), "missing --user"))?,
+        password: resolve_password(password, env_password, "message")?,
+        target: target.ok_or_else(|| CliError::usage(Some("message"), "missing --target"))?,
+        text: text.ok_or_else(|| CliError::usage(Some("message"), "missing --text"))?,
+        transport,
+        tls_ca,
+        tls_server_name,
+        tls_insecure,
+        wait_reply_secs,
+        verbosity,
+    }))
+}
+
 fn parse_analyze_args(
     args: &[String],
     initial_verbosity: Verbosity,
@@ -1083,6 +1212,12 @@ fn parse_cli_invocation(
             ParseOutcome::Help(text) => Ok(CliInvocation::Print(text)),
             ParseOutcome::Run(parsed) => Ok(CliInvocation::Run(Box::new(CliCommand::Mwi(parsed)))),
         },
+        "message" => match parse_message_args(rest, verbosity, env_password)? {
+            ParseOutcome::Help(text) => Ok(CliInvocation::Print(text)),
+            ParseOutcome::Run(parsed) => {
+                Ok(CliInvocation::Run(Box::new(CliCommand::Message(parsed))))
+            }
+        },
         "analyze" => match parse_analyze_args(rest, verbosity)? {
             ParseOutcome::Help(text) => Ok(CliInvocation::Print(text)),
             ParseOutcome::Run(parsed) => {
@@ -1224,6 +1359,27 @@ fn log_engine_event(ev: &EngineEvent) {
         }
         EngineEvent::DtmfReceived { call_id, digit } => {
             eprintln!("[bmsip] dtmf received: {call_id} '{}'", digit.to_char());
+        }
+        EngineEvent::MessageStatus {
+            message_id,
+            status,
+            status_code,
+            reason,
+        } => {
+            eprintln!(
+                "[bmsip] message status: id={message_id} status={status:?} code={status_code:?} reason={reason}"
+            );
+        }
+        EngineEvent::MessageReceived {
+            from,
+            content_type,
+            body,
+            call_id,
+            ..
+        } => {
+            eprintln!(
+                "[bmsip] message received: from={from} ct={content_type} call_id={call_id:?} body={body:?}"
+            );
         }
         EngineEvent::CallTerminated {
             call_id,
@@ -2816,11 +2972,140 @@ fn run_interop(cli: InteropCliArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+fn run_message(cli: MessageCliArgs) -> Result<(), CliError> {
+    let tls_config = build_tls_config(
+        cli.tls_ca.as_deref(),
+        cli.tls_server_name.as_deref(),
+        cli.tls_insecure,
+    )?;
+    let registrar_addr = resolve_server_addr(&cli.server, cli.transport)?;
+    let server_host = cli.server.split(':').next().unwrap_or(&cli.server);
+    let domain = cli.domain.as_deref().unwrap_or(server_host);
+    let registrar_uri = SipUri::parse(&format!("sip:{}", cli.server))
+        .map_err(|e| CliError::runtime(e.to_string()))?;
+    let target_uri = if cli.target.to_ascii_lowercase().starts_with("sip:")
+        || cli.target.to_ascii_lowercase().starts_with("sips:")
+    {
+        SipUri::parse(&cli.target).map_err(|e| {
+            CliError::usage(
+                Some("message"),
+                format!("invalid --target '{}': {e}", cli.target),
+            )
+        })?
+    } else if cli.target.contains('@') {
+        SipUri::parse(&format!("sip:{}", cli.target)).map_err(|e| {
+            CliError::usage(
+                Some("message"),
+                format!("invalid --target '{}': {e}", cli.target),
+            )
+        })?
+    } else {
+        SipUri::new(domain).with_user(cli.target.clone())
+    };
+
+    let ua_cfg = UaConfig::new(cli.user, cli.password, domain, registrar_uri, "0.0.0.0", 0)
+        .with_transport(cli.transport)
+        .with_messaging(true);
+    let eng_cfg = EngineConfig::new(ua_cfg, registrar_addr, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+        .with_tls_config(tls_config);
+    let engine = SipEngine::spawn(eng_cfg, Box::new(NullAudioPort::default()))
+        .map_err(|e| CliError::runtime(e.to_string()))?;
+
+    if let Err(err) = register_and_wait(&engine, cli.verbosity.verbose) {
+        wait_unregister_and_shutdown(engine, cli.verbosity.verbose, 1500);
+        return Err(err);
+    }
+
+    let msg_id = "cli-msg-1".to_string();
+    if let Err(err) = engine.send_command(EngineCommand::SendMessage {
+        message_id: msg_id.clone(),
+        target_uri,
+        body: cli.text,
+        content_type: None,
+    }) {
+        wait_unregister_and_shutdown(engine, cli.verbosity.verbose, 1500);
+        return Err(CliError::runtime(err.to_string()));
+    }
+
+    let mut delivery_result: Option<(MessageDeliveryStatus, Option<u16>, String)> = None;
+    let send_deadline = Instant::now() + Duration::from_secs(35);
+    while Instant::now() < send_deadline {
+        if is_interrupted() {
+            wait_unregister_and_shutdown(engine, cli.verbosity.verbose, 1500);
+            return Err(CliError::Interrupted);
+        }
+        if let Some(ev) = engine.recv_event_timeout(Duration::from_millis(50)) {
+            if cli.verbosity.verbose {
+                log_engine_event(&ev);
+            }
+            match ev {
+                EngineEvent::MessageStatus {
+                    message_id,
+                    status,
+                    status_code,
+                    reason,
+                } if message_id == msg_id => {
+                    delivery_result = Some((status, status_code, reason));
+                    break;
+                }
+                EngineEvent::MessageReceived { from, body, .. } => {
+                    println!("REPLY from {from}: {body}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if cli.wait_reply_secs > 0
+        && delivery_result
+            .as_ref()
+            .is_some_and(|(s, _, _)| *s != MessageDeliveryStatus::Failed)
+    {
+        let reply_deadline = Instant::now() + Duration::from_secs(cli.wait_reply_secs);
+        while Instant::now() < reply_deadline {
+            if is_interrupted() {
+                wait_unregister_and_shutdown(engine, cli.verbosity.verbose, 1500);
+                return Err(CliError::Interrupted);
+            }
+            if let Some(ev) = engine.recv_event_timeout(Duration::from_millis(50)) {
+                if cli.verbosity.verbose {
+                    log_engine_event(&ev);
+                }
+                if let EngineEvent::MessageReceived { from, body, .. } = ev {
+                    println!("REPLY from {from}: {body}");
+                }
+            }
+        }
+    }
+
+    wait_unregister_and_shutdown(engine, cli.verbosity.verbose, 1500);
+
+    match delivery_result {
+        Some((MessageDeliveryStatus::Delivered, code, reason)) => {
+            if !cli.verbosity.quiet {
+                println!("Delivered (SIP {} {reason})", code.unwrap_or(200));
+            }
+            Ok(())
+        }
+        Some((MessageDeliveryStatus::Accepted, code, reason)) => {
+            if !cli.verbosity.quiet {
+                println!("Accepted (SIP {} {reason})", code.unwrap_or(202));
+            }
+            Ok(())
+        }
+        Some((MessageDeliveryStatus::Failed, code, reason)) => Err(CliError::runtime(format!(
+            "SIP MESSAGE failed (code={code:?}): {reason}"
+        ))),
+        None => Err(CliError::runtime("SIP MESSAGE status timed out")),
+    }
+}
+
 fn command_verbose(cmd: &CliCommand) -> bool {
     match cmd {
         CliCommand::Call(c) => c.verbosity.verbose,
         CliCommand::Listen(c) => c.verbosity.verbose,
         CliCommand::Mwi(c) => c.verbosity.verbose,
+        CliCommand::Message(c) => c.verbosity.verbose,
         CliCommand::Analyze(c) => c.verbosity.verbose,
         CliCommand::Selftest(c) => c.verbosity.verbose,
         CliCommand::Interop(c) => c.verbosity.verbose,
@@ -2871,6 +3156,7 @@ fn main() -> ExitCode {
                 CliCommand::Call(c) => run_call(c),
                 CliCommand::Listen(c) => run_listen(c),
                 CliCommand::Mwi(c) => run_mwi(c),
+                CliCommand::Message(c) => run_message(c),
                 CliCommand::Analyze(c) => run_analyze(c),
                 CliCommand::Selftest(c) => run_selftest(c),
                 CliCommand::Interop(c) => run_interop(c),
@@ -3171,5 +3457,40 @@ mod tests {
         assert!(custom.watch);
         assert!(custom.json);
         assert!(custom.verbosity.quiet);
+    }
+
+    #[test]
+    fn parses_message_subcommand_args() {
+        let inv = parse_cli_invocation(
+            &vec_str(&[
+                "message",
+                "-s",
+                "asterisk:5060",
+                "-u",
+                "1001",
+                "-p",
+                "secret1001",
+                "--target",
+                "1002",
+                "--text",
+                "Код: 4821",
+                "--wait-reply-secs",
+                "2",
+            ]),
+            None,
+        )
+        .unwrap();
+        let CliInvocation::Run(cmd) = inv else {
+            panic!("expected Run invocation");
+        };
+        let CliCommand::Message(args) = *cmd else {
+            panic!("expected CliCommand::Message");
+        };
+        assert_eq!(args.server, "asterisk:5060");
+        assert_eq!(args.user, "1001");
+        assert_eq!(args.password, "secret1001");
+        assert_eq!(args.target, "1002");
+        assert_eq!(args.text, "Код: 4821");
+        assert_eq!(args.wait_reply_secs, 2);
     }
 }

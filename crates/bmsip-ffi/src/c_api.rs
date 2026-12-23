@@ -646,6 +646,34 @@ pub unsafe extern "C" fn bmsip_client_send_info_dtmf(
     })
 }
 
+/// Sends an out-of-dialog RFC 3428 SIP `MESSAGE` (`text/plain; charset=UTF-8`) (`0` on success, `-1` on error).
+///
+/// # Safety
+/// `client`, `message_id`, `target_uri`, and `body` must be valid null-terminated UTF-8 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn bmsip_client_send_message(
+    client: *const BmsipClientHandle,
+    message_id: *const c_char,
+    target_uri: *const c_char,
+    body: *const c_char,
+) -> i32 {
+    ffi_guard_i32(|| {
+        let (Some(c), Some(id), Some(uri), Some(text)) = (
+            unsafe { client_ref(client) },
+            unsafe { cstr_to_string(message_id) },
+            unsafe { cstr_to_string(target_uri) },
+            unsafe { cstr_to_string(body) },
+        ) else {
+            return -1;
+        };
+        if c.send_message(id, uri, text).is_ok() {
+            0
+        } else {
+            -1
+        }
+    })
+}
+
 /// Sends `183 Session Progress` with negotiated early-media SDP on an incoming call (`0` on success, `-1` on error).
 ///
 /// # Safety
@@ -951,5 +979,43 @@ mod tests {
             assert_eq!(bmsip_client_pop_pcm(handle, pcm.as_mut_ptr(), 160), 0);
             bmsip_client_free(handle);
         }
+    }
+
+    #[test]
+    fn ffi_send_message_rejects_null_and_serializes_message_events_json() {
+        // SAFETY: intentionally passing null pointers to confirm guard returns -1 without UB.
+        unsafe {
+            assert_eq!(
+                bmsip_client_send_message(ptr::null(), ptr::null(), ptr::null(), ptr::null()),
+                -1
+            );
+        }
+
+        let status_json = crate::client::FfiEvent {
+            kind: crate::client::FfiEventKind::MessageStatus,
+            call_id: Some("m-42".to_string()),
+            detail: Some("accepted|Accepted".to_string()),
+            status_code: Some(202),
+            answered_elsewhere: false,
+            black_box_json: None,
+        }
+        .to_json();
+        assert!(status_json.contains("\"kind\":\"MessageStatus\""));
+        assert!(status_json.contains("\"call_id\":\"m-42\""));
+        assert!(status_json.contains("\"detail\":\"accepted|Accepted\""));
+        assert!(status_json.contains("\"status_code\":202"));
+
+        let rx_json = crate::client::FfiEvent {
+            kind: crate::client::FfiEventKind::MessageReceived,
+            call_id: None,
+            detail: Some("\"Nova\" <sip:pbx@10.0.0.1>\nКод: 4821".to_string()),
+            status_code: Some(200),
+            answered_elsewhere: false,
+            black_box_json: None,
+        }
+        .to_json();
+        assert!(rx_json.contains("\"kind\":\"MessageReceived\""));
+        assert!(rx_json.contains("\\nКод: 4821"));
+        assert!(rx_json.contains("\"status_code\":200"));
     }
 }

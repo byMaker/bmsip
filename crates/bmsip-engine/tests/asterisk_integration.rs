@@ -3842,28 +3842,27 @@ fn live_asterisk_blf_dialog_subscription_and_directed_pickup() {
         })
         .unwrap();
 
+    let mut saw_9999_unavail = false;
+    let mut saw_1004_offline = false;
+    let phase4_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < phase4_dl && !(saw_9999_unavail && saw_1004_offline) {
+        if let Some(EngineEvent::BlfUpdated {
+            target_uri, status, ..
+        }) = eng_1001.recv_event_timeout(Duration::from_millis(50))
+        {
+            if target_uri == t9999_str && status == bmsip_engine::BlfStatus::Unavailable {
+                saw_9999_unavail = true;
+            } else if target_uri == t1004_str && status == bmsip_engine::BlfStatus::Offline {
+                saw_1004_offline = true;
+            }
+        }
+    }
     assert!(
-        wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
-            e,
-            EngineEvent::BlfUpdated {
-                target_uri,
-                status: bmsip_engine::BlfStatus::Unavailable,
-                ..
-            } if target_uri == &t9999_str
-        ))
-        .is_some(),
+        saw_9999_unavail,
         "expected missing hint 9999 to report BlfStatus::Unavailable (404)"
     );
     assert!(
-        wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
-            e,
-            EngineEvent::BlfUpdated {
-                target_uri,
-                status: bmsip_engine::BlfStatus::Offline,
-                ..
-            } if target_uri == &t1004_str
-        ))
-        .is_some(),
+        saw_1004_offline,
         "expected unregistered hint 1004 to report BlfStatus::Offline via PIDF closed"
     );
 
@@ -3899,4 +3898,129 @@ fn live_asterisk_blf_dialog_subscription_and_directed_pickup() {
     let _ = eng_1001.shutdown();
     let _ = eng_1002.shutdown();
     let _ = eng_1003.shutdown();
+}
+
+#[test]
+fn live_asterisk_sip_message_exchange_utf8_auth_and_404() {
+    let _guard = ASTERISK_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let asterisk_addr = resolve_asterisk();
+    let local_ip = discover_local_ip(asterisk_addr);
+    let registrar_uri = SipUri::parse(&format!("sip:{asterisk_addr}")).unwrap();
+
+    let spawn_user = |ext: &str, pw: &str| {
+        let ua_cfg = UaConfig::new(
+            ext,
+            pw,
+            asterisk_addr.ip().to_string(),
+            registrar_uri.clone(),
+            local_ip.to_string(),
+            0,
+        )
+        .with_messaging(true);
+        let eng_cfg =
+            EngineConfig::new(ua_cfg, asterisk_addr, local_ip, 0).with_udp_keepalive_secs(0);
+        let eng = SipEngine::spawn(eng_cfg, Box::new(bmsip_engine::NullAudioPort::default()))
+            .expect("spawn engine");
+        eng.send_command(EngineCommand::Register).unwrap();
+        assert!(wait_for_engine_event(&eng, Duration::from_secs(5), |e| {
+            matches!(
+                e,
+                EngineEvent::RegistrationChanged(RegistrationState::Registered { .. })
+            )
+        })
+        .is_some());
+        eng
+    };
+
+    let eng_1001 = spawn_user("1001", "secret1001");
+    let eng_1002 = spawn_user("1002", "secret1002");
+
+    let target_1002 = SipUri::parse(&format!("sip:1002@{asterisk_addr}")).unwrap();
+    let target_1001 = SipUri::parse(&format!("sip:1001@{asterisk_addr}")).unwrap();
+    let target_9999 = SipUri::parse(&format!("sip:9999@{asterisk_addr}")).unwrap();
+    let payload = "Код: 4821 — тестовое сообщение";
+
+    eng_1001
+        .send_command(EngineCommand::SendMessage {
+            message_id: "live-msg-1".to_string(),
+            target_uri: target_1002,
+            body: payload.to_string(),
+            content_type: None,
+        })
+        .unwrap();
+
+    let status_ev = wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::MessageStatus { message_id, .. } if message_id == "live-msg-1")
+    })
+    .expect("expected MessageStatus for live-msg-1");
+    assert!(
+        matches!(
+            status_ev,
+            EngineEvent::MessageStatus {
+                status: bmsip_engine::bmsip_core::dialog::MessageDeliveryStatus::Accepted
+                    | bmsip_engine::bmsip_core::dialog::MessageDeliveryStatus::Delivered,
+                status_code: Some(200 | 202),
+                ..
+            }
+        ),
+        "unexpected status event: {status_ev:?}"
+    );
+
+    let rx_ev = wait_for_engine_event(&eng_1002, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::MessageReceived { .. })
+    })
+    .expect("expected 1002 to receive UTF-8 SIP MESSAGE");
+    match rx_ev {
+        EngineEvent::MessageReceived { body, .. } => assert_eq!(body, payload),
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Reply back from 1002 -> 1001.
+    let reply = "Принято: 4821";
+    eng_1002
+        .send_command(EngineCommand::SendMessage {
+            message_id: "live-msg-reply".to_string(),
+            target_uri: target_1001,
+            body: reply.to_string(),
+            content_type: None,
+        })
+        .unwrap();
+    let rx_reply = wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::MessageReceived { .. })
+    })
+    .expect("expected 1001 to receive reply SIP MESSAGE");
+    match rx_reply {
+        EngineEvent::MessageReceived { body, .. } => assert_eq!(body, reply),
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // Unknown destination must fail with SIP 404.
+    eng_1001
+        .send_command(EngineCommand::SendMessage {
+            message_id: "live-msg-404".to_string(),
+            target_uri: target_9999,
+            body: "should fail".to_string(),
+            content_type: None,
+        })
+        .unwrap();
+    let err_ev = wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| {
+        matches!(e, EngineEvent::MessageStatus { message_id, .. } if message_id == "live-msg-404")
+    })
+    .expect("expected MessageStatus for 404 destination");
+    assert!(
+        matches!(
+            err_ev,
+            EngineEvent::MessageStatus {
+                status: bmsip_engine::bmsip_core::dialog::MessageDeliveryStatus::Failed,
+                status_code: Some(404),
+                ..
+            }
+        ),
+        "expected Failed(404), got {err_ev:?}"
+    );
+
+    let _ = eng_1001.shutdown();
+    let _ = eng_1002.shutdown();
 }

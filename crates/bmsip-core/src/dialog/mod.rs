@@ -1,6 +1,6 @@
-//! MODULE_CONTRACT: Sans-I/O SIP User Agent (`UserAgent`), Account Registration FSM (RFC 3261 §10), MWI Event Subscription/Notification FSM (RFC 3842 / RFC 6665), BLF Dialog Event FSM (RFC 4235 / RFC 6665), and Invite Dialog FSM (RFC 3261 §9, §12–15).
-//! INVARIANTS: Zero I/O or system clock access; handles 401/407 Digest challenges on REGISTER/SUBSCRIBE/INVITE/BYE/UPDATE/REFER/INFO; enforces RFC 3261 §9.1 CANCEL ordering (defer CANCEL until 1xx arrives); supports Early Media (`183`/`180` SDP), Hold/Resume, UPDATE (RFC 3311), PRACK/100rel (RFC 3262), Session-Timers (RFC 4028), REFER/Replaces transfer (RFC 3515/3891), Voicemail MWI (RFC 3842/6665), BLF Dialog Subscriptions & Pickup (RFC 4235/5359), INFO DTMF (RFC 2976), Reason (RFC 3326), and P-Asserted-Identity/Privacy (RFC 3323/3325).
-//! RFC_REFS: RFC 2976; RFC 3261 Sections 9, 10, 12, 13, 14, 15; RFC 3262; RFC 3264; RFC 3311; RFC 3323; RFC 3325; RFC 3326; RFC 3389; RFC 3515; RFC 3842; RFC 3891; RFC 4028; RFC 4235; RFC 5359 Section 2.16; RFC 6337; RFC 6665.
+//! MODULE_CONTRACT: Sans-I/O SIP User Agent (`UserAgent`), Account Registration FSM (RFC 3261 §10), MWI Event Subscription/Notification FSM (RFC 3842 / RFC 6665), BLF Dialog Event FSM (RFC 4235 / RFC 6665), Out-of-Dialog SIP MESSAGE UAC/UAS (RFC 3428), and Invite Dialog FSM (RFC 3261 §9, §12–15).
+//! INVARIANTS: Zero I/O or system clock access; handles 401/407 Digest challenges on REGISTER/SUBSCRIBE/INVITE/BYE/UPDATE/REFER/INFO/MESSAGE; enforces RFC 3261 §9.1 CANCEL ordering (defer CANCEL until 1xx arrives); enforces RFC 3428 §8 UDP 1300-byte wire limit and per-target congestion queueing; supports Early Media (`183`/`180` SDP), Hold/Resume, UPDATE (RFC 3311), PRACK/100rel (RFC 3262), Session-Timers (RFC 4028), REFER/Replaces transfer (RFC 3515/3891), Voicemail MWI (RFC 3842/6665), BLF Dialog Subscriptions & Pickup (RFC 4235/5359), INFO DTMF (RFC 2976), Reason (RFC 3326), and P-Asserted-Identity/Privacy (RFC 3323/3325).
+//! RFC_REFS: RFC 2976; RFC 3261 Sections 9, 10, 12, 13, 14, 15; RFC 3262; RFC 3264; RFC 3311; RFC 3323; RFC 3325; RFC 3326; RFC 3389; RFC 3428; RFC 3515; RFC 3842; RFC 3891; RFC 4028; RFC 4235; RFC 5359 Section 2.16; RFC 6337; RFC 6665.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -23,10 +23,20 @@ use crate::sip::{
 use crate::transaction::{RfcTimers, TransactionEvent, TransactionId, TransactionManager};
 
 pub const DEFAULT_USER_AGENT: &str = concat!("bmsip/", env!("CARGO_PKG_VERSION"));
-const ALLOW_METHODS: &str =
+const ALLOW_METHODS_BASE: &str =
     "INVITE, ACK, CANCEL, BYE, OPTIONS, UPDATE, PRACK, INFO, REFER, NOTIFY, SUBSCRIBE";
+const ALLOW_METHODS_WITH_MESSAGE: &str =
+    "INVITE, ACK, CANCEL, BYE, OPTIONS, UPDATE, PRACK, INFO, REFER, NOTIFY, SUBSCRIBE, MESSAGE";
 const ALLOW_EVENTS: &str = "message-summary, dialog, presence, refer";
 const SUPPORTED_EXTENSIONS: &str = "timer, 100rel, replaces";
+/// Maximum total wire size (headers + body) for an outbound UDP `MESSAGE` per RFC 3428 Section 8.
+pub const MAX_UDP_MESSAGE_WIRE_BYTES: usize = 1300;
+/// Maximum UTF-8 body size permitted for reliable (`TCP`/`TLS`) `MESSAGE` requests.
+pub const MAX_RELIABLE_MESSAGE_BODY_BYTES: usize = 8192;
+/// Maximum number of queued out-of-dialog UDP `MESSAGE` requests awaiting an active transaction per target.
+pub const MAX_QUEUED_UDP_MESSAGES_PER_TARGET: usize = 16;
+/// Default `Content-Type` header used for RFC 3428 SIP `MESSAGE` payloads.
+pub const DEFAULT_MESSAGE_CONTENT_TYPE: &str = "text/plain; charset=UTF-8";
 const MWI_AUTO_SUBSCRIBE_DELAY: Duration = Duration::from_millis(1500);
 const DEFAULT_MWI_EXPIRES_SECS: u32 = 3600;
 const MIN_MWI_EXPIRES_SECS: u32 = 60;
@@ -152,6 +162,8 @@ pub struct UaConfig {
     /// When `true` (default), sends a companion `Event: presence` (RFC 3863/4480 PIDF) subscription
     /// alongside each RFC 4235 `Event: dialog` BLF target so unregistered peers report `Offline`.
     pub blf_presence_enabled: bool,
+    /// Enables RFC 3428 SIP `MESSAGE` advertisement in `Allow`, inbound `200 OK` handling, and outbound `send_message` (default `true`).
+    pub messaging_enabled: bool,
 }
 
 impl UaConfig {
@@ -194,6 +206,7 @@ impl UaConfig {
             mwi_target_uri: None,
             mwi_expires_secs: DEFAULT_MWI_EXPIRES_SECS,
             blf_presence_enabled: true,
+            messaging_enabled: true,
         }
     }
 
@@ -284,6 +297,20 @@ impl UaConfig {
         self
     }
 
+    /// Enables or disables RFC 3428 SIP `MESSAGE` support (`Allow` advertisement, inbound UAS `200 OK`, and outbound `send_message`).
+    pub fn with_messaging(mut self, enabled: bool) -> Self {
+        self.messaging_enabled = enabled;
+        self
+    }
+
+    pub(crate) fn allow_methods_header(&self) -> &'static str {
+        if self.messaging_enabled {
+            ALLOW_METHODS_WITH_MESSAGE
+        } else {
+            ALLOW_METHODS_BASE
+        }
+    }
+
     /// Evaluates the effective SRTP mode enforcing RFC 4568 §8 (SDES requires TLS unless explicitly overridden).
     pub fn effective_srtp_mode(&self) -> Result<SrtpMode, SipError> {
         let sdes_transport_allowed =
@@ -327,6 +354,17 @@ impl UaConfig {
         }
         addr
     }
+}
+
+/// Terminal RFC 3428 delivery outcome of an outbound SIP `MESSAGE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageDeliveryStatus {
+    /// `200 OK` — final recipient accepted the message.
+    Delivered,
+    /// `202 Accepted` (or other `2xx`) — store-and-forward / B2BUA PBX accepted the message for processing.
+    Accepted,
+    /// `3xx`–`6xx` failure response, Timer F transaction timeout, or local validation failure.
+    Failed,
 }
 
 /// High-level dialog and registration events emitted by [`UserAgent`].
@@ -389,6 +427,22 @@ pub enum UaEvent {
         call_id: String,
         digit: char,
         duration_ms: u32,
+    },
+    /// Delivery status of an outbound SIP `MESSAGE` (RFC 3428).
+    MessageStatus {
+        message_id: String,
+        status: MessageDeliveryStatus,
+        status_code: Option<u16>,
+        reason: String,
+    },
+    /// Inbound SIP `MESSAGE` (`text/plain`) accepted with `200 OK` (RFC 3428).
+    MessageReceived {
+        from: NameAddr,
+        to: NameAddr,
+        content_type: String,
+        body: String,
+        /// Populated if the `MESSAGE` matched an active `INVITE` dialog (e.g. PBX `SendText()`).
+        call_id: Option<String>,
     },
     CallTerminated {
         call_id: String,
@@ -803,6 +857,19 @@ impl CallSession {
     }
 }
 
+#[derive(Debug, Clone)]
+struct OutboundMessageTask {
+    message_id: String,
+    target_key: String,
+    target_uri: SipUri,
+    call_id: String,
+    local_tag: String,
+    cseq: u32,
+    content_type: String,
+    body: Vec<u8>,
+    auth: AuthRetryState,
+}
+
 /// Sans-I/O SIP User Agent combining RFC 3261 transactions, account registration, and call dialogs.
 #[derive(Debug)]
 pub struct UserAgent {
@@ -814,6 +881,9 @@ pub struct UserAgent {
     blf_order: Vec<String>,
     blf_sessions: HashMap<String, BlfSubSession>,
     tx_to_blf: HashMap<TransactionId, (String, BlfSubKind)>,
+    active_msg_txs: HashMap<TransactionId, OutboundMessageTask>,
+    udp_msg_in_flight: HashMap<String, TransactionId>,
+    udp_msg_queues: HashMap<String, VecDeque<OutboundMessageTask>>,
     calls: HashMap<String, CallSession>,
     tx_to_call: HashMap<TransactionId, (String, CallTxKind)>,
     pending_events: VecDeque<UaEvent>,
@@ -874,6 +944,9 @@ impl UserAgent {
             blf_order: Vec::new(),
             blf_sessions: HashMap::new(),
             tx_to_blf: HashMap::new(),
+            active_msg_txs: HashMap::new(),
+            udp_msg_in_flight: HashMap::new(),
+            udp_msg_queues: HashMap::new(),
             calls: HashMap::new(),
             tx_to_call: HashMap::new(),
             pending_events: VecDeque::new(),
@@ -1229,6 +1302,164 @@ impl UserAgent {
         Ok(())
     }
 
+    /// Sends an out-of-dialog RFC 3428 SIP `MESSAGE` (`Content-Type` defaults to `text/plain; charset=UTF-8`).
+    ///
+    /// On UDP, enforces RFC 3428 Section 8 wire-size limit (`<= 1300` bytes) and per-target congestion
+    /// queueing (at most one active transaction per normalized peer URI).
+    pub fn send_message(
+        &mut self,
+        message_id: impl Into<String>,
+        mut target_uri: SipUri,
+        body: impl Into<String>,
+        content_type: Option<&str>,
+        now: Instant,
+    ) -> Result<(), SipError> {
+        if !self.config.messaging_enabled {
+            return Err(SipError::TransactionError(
+                "SIP MESSAGE is disabled in UaConfig".to_string(),
+            ));
+        }
+
+        let ct = match content_type {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.contains('\r') || trimmed.contains('\n') {
+                    return Err(SipError::ParseError(
+                        "invalid Content-Type header for SIP MESSAGE".to_string(),
+                    ));
+                }
+                trimmed.to_string()
+            }
+            None => DEFAULT_MESSAGE_CONTENT_TYPE.to_string(),
+        };
+
+        let body_bytes = body.into().into_bytes();
+        if self.config.transport.is_reliable() && body_bytes.len() > MAX_RELIABLE_MESSAGE_BODY_BYTES
+        {
+            return Err(SipError::ParseError(format!(
+                "SIP MESSAGE body size {} exceeds reliable limit ({MAX_RELIABLE_MESSAGE_BODY_BYTES} bytes)",
+                body_bytes.len()
+            )));
+        }
+
+        // Strip URI headers from the Request-URI / To URI to mirror INVITE/SUBSCRIBE conventions.
+        target_uri.headers.clear();
+        let target_key = normalize_blf_key(&target_uri);
+        let task = OutboundMessageTask {
+            message_id: message_id.into(),
+            target_key: target_key.clone(),
+            target_uri,
+            call_id: self.next_call_id(),
+            local_tag: self.next_tag(),
+            cseq: 1,
+            content_type: ct,
+            body: body_bytes,
+            auth: AuthRetryState::default(),
+        };
+
+        if self.config.transport == SipTransport::Udp {
+            let probe = self.build_message_request(&task, "z9hG4bK-probe-00000000");
+            let wire_len = probe.to_bytes().len();
+            if wire_len > MAX_UDP_MESSAGE_WIRE_BYTES {
+                return Err(SipError::ParseError(format!(
+                    "UDP SIP MESSAGE size {wire_len} exceeds RFC 3428 {MAX_UDP_MESSAGE_WIRE_BYTES}-byte limit"
+                )));
+            }
+            if self.udp_msg_in_flight.contains_key(&target_key) {
+                let queue = self.udp_msg_queues.entry(target_key).or_default();
+                if queue.len() >= MAX_QUEUED_UDP_MESSAGES_PER_TARGET {
+                    return Err(SipError::TransactionError(format!(
+                        "per-target UDP MESSAGE queue full (max {MAX_QUEUED_UDP_MESSAGES_PER_TARGET})"
+                    )));
+                }
+                queue.push_back(task);
+                return Ok(());
+            }
+        }
+
+        self.start_message_task(task, now)
+    }
+
+    fn build_message_request(&self, task: &OutboundMessageTask, branch: &str) -> SipRequest {
+        // RFC 3428 §4: out-of-dialog MESSAGE has no To-tag, no Contact, and byte-exact Content-Length.
+        let mut req = SipRequest::new(Method::Message, task.target_uri.clone())
+            .with_body(&task.content_type, task.body.clone());
+        req.headers.add(
+            "Via",
+            Via::new(
+                self.config.transport.via_proto(),
+                format!("{}:{}", self.config.local_host, self.config.local_sip_port),
+                branch,
+            )
+            .to_string(),
+        );
+        req.headers.set(
+            "From",
+            self.config
+                .local_from_name_addr()
+                .with_tag(task.local_tag.clone())
+                .to_string(),
+        );
+        req.headers
+            .set("To", NameAddr::new(task.target_uri.clone()).to_string());
+        req.headers.set("Call-ID", task.call_id.clone());
+        req.headers
+            .set("CSeq", CSeq::new(task.cseq, Method::Message).to_string());
+        req.headers.set("Max-Forwards", "70");
+        req.headers.set("Allow", self.config.allow_methods_header());
+        req.headers
+            .set("User-Agent", self.config.effective_user_agent());
+        task.auth.apply(&mut req.headers);
+        req
+    }
+
+    fn start_message_task(
+        &mut self,
+        task: OutboundMessageTask,
+        now: Instant,
+    ) -> Result<(), SipError> {
+        let branch = self.next_branch();
+        let req = self.build_message_request(&task, &branch);
+        let tx_id = self.transactions.start_client_transaction(req, now)?;
+        if self.config.transport == SipTransport::Udp {
+            self.udp_msg_in_flight
+                .insert(task.target_key.clone(), tx_id.clone());
+        }
+        self.active_msg_txs.insert(tx_id, task);
+        Ok(())
+    }
+
+    fn pump_next_udp_message(&mut self, target_key: &str, now: Instant) {
+        if self.config.transport != SipTransport::Udp {
+            return;
+        }
+        while let Some(next_task) = self
+            .udp_msg_queues
+            .get_mut(target_key)
+            .and_then(VecDeque::pop_front)
+        {
+            let empty_now = self
+                .udp_msg_queues
+                .get(target_key)
+                .is_some_and(VecDeque::is_empty);
+            if empty_now {
+                self.udp_msg_queues.remove(target_key);
+            }
+            match self.start_message_task(next_task.clone(), now) {
+                Ok(()) => return,
+                Err(err) => {
+                    self.pending_events.push_back(UaEvent::MessageStatus {
+                        message_id: next_task.message_id,
+                        status: MessageDeliveryStatus::Failed,
+                        status_code: None,
+                        reason: err.to_string(),
+                    });
+                }
+            }
+        }
+        self.udp_msg_queues.remove(target_key);
+    }
+
     /// Starts an outbound `INVITE` call with an SDP audio offer and returns its `Call-ID`.
     pub fn dial(
         &mut self,
@@ -1405,7 +1636,8 @@ impl UserAgent {
         };
         resp.headers.set("To", to_hdr);
         resp.headers.set("Contact", contact);
-        resp.headers.set("Allow", ALLOW_METHODS);
+        resp.headers
+            .set("Allow", self.config.allow_methods_header());
 
         let tx_events = self.transactions.send_server_response(&tx_id, resp, now)?;
         self.process_transaction_events(tx_events, now);
@@ -1478,7 +1710,8 @@ impl UserAgent {
         resp.headers.set("Contact", contact);
         resp.headers.set("Require", "100rel");
         resp.headers.set("RSeq", rseq.to_string());
-        resp.headers.set("Allow", ALLOW_METHODS);
+        resp.headers
+            .set("Allow", self.config.allow_methods_header());
         resp.headers.set("Supported", SUPPORTED_EXTENSIONS);
 
         let tx_events = self
@@ -1616,7 +1849,8 @@ impl UserAgent {
             "Contact",
             NameAddr::new(self.config.contact_uri()).to_string(),
         );
-        resp.headers.set("Allow", ALLOW_METHODS);
+        resp.headers
+            .set("Allow", self.config.allow_methods_header());
         resp.headers.set("Supported", SUPPORTED_EXTENSIONS);
 
         let tx_events = self.transactions.send_server_response(&tx_id, resp, now)?;
@@ -1714,7 +1948,8 @@ impl UserAgent {
                 "Contact",
                 NameAddr::new(self.config.contact_uri()).to_string(),
             );
-            resp.headers.set("Allow", ALLOW_METHODS);
+            resp.headers
+                .set("Allow", self.config.allow_methods_header());
             resp.headers.set("Supported", SUPPORTED_EXTENSIONS);
             self.apply_uas_session_timer_to_response(call_id, &req, &mut resp, now);
 
@@ -1792,7 +2027,8 @@ impl UserAgent {
             "Contact",
             NameAddr::new(self.config.contact_uri()).to_string(),
         );
-        resp.headers.set("Allow", ALLOW_METHODS);
+        resp.headers
+            .set("Allow", self.config.allow_methods_header());
         resp.headers.set("Supported", SUPPORTED_EXTENSIONS);
         self.apply_uas_session_timer_to_response(call_id, &req, &mut resp, now);
 
@@ -3264,7 +3500,7 @@ impl UserAgent {
         req.headers.set("Max-Forwards", "70");
         req.headers.set("Contact", contact);
         req.headers.set("Expires", expires.to_string());
-        req.headers.set("Allow", ALLOW_METHODS);
+        req.headers.set("Allow", self.config.allow_methods_header());
         req.headers.set("Allow-Events", self.allow_events_header());
         req.headers.set("Supported", SUPPORTED_EXTENSIONS);
         req.headers
@@ -3350,7 +3586,7 @@ impl UserAgent {
         req.headers.set("Event", MWI_EVENT_PACKAGE);
         req.headers.set("Accept", MWI_CONTENT_TYPE);
         req.headers.set("Expires", expires.to_string());
-        req.headers.set("Allow", ALLOW_METHODS);
+        req.headers.set("Allow", self.config.allow_methods_header());
         req.headers.set("Allow-Events", self.allow_events_header());
         req.headers.set("Supported", SUPPORTED_EXTENSIONS);
         req.headers
@@ -3775,7 +4011,7 @@ impl UserAgent {
             req.headers.set("Event", event_hdr);
             req.headers.set("Accept", accept_hdr);
             req.headers.set("Expires", expires.to_string());
-            req.headers.set("Allow", ALLOW_METHODS);
+            req.headers.set("Allow", self.config.allow_methods_header());
             req.headers.set("Allow-Events", allow_events);
             req.headers.set("Supported", SUPPORTED_EXTENSIONS);
             req.headers
@@ -3824,7 +4060,7 @@ impl UserAgent {
         req.headers.set("Max-Forwards", "70");
         req.headers
             .set("Contact", NameAddr::new(config.contact_uri()).to_string());
-        req.headers.set("Allow", ALLOW_METHODS);
+        req.headers.set("Allow", config.allow_methods_header());
         req.headers.set("Supported", SUPPORTED_EXTENSIONS);
         req.headers.set("User-Agent", config.effective_user_agent());
         if let Some(se) = call.session_expires_secs {
@@ -3880,7 +4116,7 @@ impl UserAgent {
         req.headers.set("Max-Forwards", "70");
         req.headers
             .set("Contact", NameAddr::new(config.contact_uri()).to_string());
-        req.headers.set("Allow", ALLOW_METHODS);
+        req.headers.set("Allow", config.allow_methods_header());
         req.headers.set("Supported", SUPPORTED_EXTENSIONS);
         req.headers.set("User-Agent", config.effective_user_agent());
         if let Some(se) = call.session_expires_secs {
@@ -4197,7 +4433,8 @@ impl UserAgent {
         match request.method {
             Method::Options => {
                 if let Ok(mut resp) = request.create_response(200, "OK") {
-                    resp.headers.set("Allow", ALLOW_METHODS);
+                    resp.headers
+                        .set("Allow", self.config.allow_methods_header());
                     resp.headers.set("Allow-Events", self.allow_events_header());
                     resp.headers.set("Supported", SUPPORTED_EXTENSIONS);
                     self.send_uas_response(&tx_id, resp, None, now);
@@ -4227,8 +4464,13 @@ impl UserAgent {
             Method::Info => {
                 self.on_inbound_info(tx_id, request, now);
             }
+            Method::Message => {
+                self.on_inbound_message(tx_id, request, now);
+            }
             _ => {
-                if let Ok(resp) = request.create_response(405, "Method Not Allowed") {
+                if let Ok(mut resp) = request.create_response(405, "Method Not Allowed") {
+                    resp.headers
+                        .set("Allow", self.config.allow_methods_header());
                     self.send_uas_response(&tx_id, resp, None, now);
                 }
             }
@@ -4615,7 +4857,8 @@ impl UserAgent {
                 "Contact",
                 NameAddr::new(self.config.contact_uri()).to_string(),
             );
-            resp.headers.set("Allow", ALLOW_METHODS);
+            resp.headers
+                .set("Allow", self.config.allow_methods_header());
             resp.headers.set("Supported", SUPPORTED_EXTENSIONS);
             self.apply_uas_session_timer_to_response(call_id, &request, &mut resp, now);
             self.ensure_response_to_tag(&mut resp, local_tag.as_deref());
@@ -4710,7 +4953,8 @@ impl UserAgent {
             "Contact",
             NameAddr::new(self.config.contact_uri()).to_string(),
         );
-        resp.headers.set("Allow", ALLOW_METHODS);
+        resp.headers
+            .set("Allow", self.config.allow_methods_header());
         resp.headers.set("Supported", SUPPORTED_EXTENSIONS);
         self.apply_uas_session_timer_to_response(call_id, &request, &mut resp, now);
         self.ensure_response_to_tag(&mut resp, local_tag.as_deref());
@@ -5011,7 +5255,8 @@ impl UserAgent {
                 "Contact",
                 NameAddr::new(self.config.contact_uri()).to_string(),
             );
-            resp.headers.set("Allow", ALLOW_METHODS);
+            resp.headers
+                .set("Allow", self.config.allow_methods_header());
             resp.headers.set("Supported", SUPPORTED_EXTENSIONS);
             self.apply_uas_session_timer_to_response(&call_id, &request, &mut resp, now);
             self.send_uas_response(&tx_id, resp, local_tag.as_deref(), now);
@@ -5089,7 +5334,8 @@ impl UserAgent {
             "Contact",
             NameAddr::new(self.config.contact_uri()).to_string(),
         );
-        resp.headers.set("Allow", ALLOW_METHODS);
+        resp.headers
+            .set("Allow", self.config.allow_methods_header());
         resp.headers.set("Supported", SUPPORTED_EXTENSIONS);
         self.apply_uas_session_timer_to_response(&call_id, &request, &mut resp, now);
         self.send_uas_response(&tx_id, resp, local_tag.as_deref(), now);
@@ -5880,6 +6126,139 @@ impl UserAgent {
         }
     }
 
+    fn on_inbound_message(&mut self, tx_id: TransactionId, request: SipRequest, now: Instant) {
+        if !self.config.messaging_enabled {
+            if let Ok(mut resp) = request.create_response(405, "Method Not Allowed") {
+                resp.headers
+                    .set("Allow", self.config.allow_methods_header());
+                self.send_uas_response(&tx_id, resp, None, now);
+            }
+            return;
+        }
+
+        let (Ok(from), Ok(to)) = (request.from(), request.to()) else {
+            self.send_simple_server_response(&tx_id, &request, 400, "Bad Request", now);
+            return;
+        };
+
+        let raw_ct = request
+            .headers
+            .get("Content-Type")
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let (is_supported_ct, effective_ct) = match raw_ct {
+            Some(ct) => {
+                let media_type = ct.split(';').next().unwrap_or("").trim();
+                (
+                    media_type.eq_ignore_ascii_case("text/plain"),
+                    ct.to_string(),
+                )
+            }
+            None => (
+                request.body.is_empty(),
+                DEFAULT_MESSAGE_CONTENT_TYPE.to_string(),
+            ),
+        };
+        if !is_supported_ct {
+            if let Ok(mut resp) = request.create_response(415, "Unsupported Media Type") {
+                resp.headers.set("Accept", "text/plain");
+                resp.headers
+                    .set("Allow", self.config.allow_methods_header());
+                self.send_uas_response(&tx_id, resp, None, now);
+            }
+            return;
+        }
+
+        let matched_call = request.call_id().ok().and_then(|cid| {
+            let call = self.calls.get(cid)?;
+            // Standard out-of-dialog RFC 3428 MESSAGE has no To-tag.
+            let to_tag = to.tag.as_deref()?;
+            if call.local_tag != to_tag {
+                return None;
+            }
+            Some((cid.to_string(), call.local_tag.clone()))
+        });
+        let (matched_call_id, dialog_tag) = match matched_call {
+            Some((cid, ltag)) => (Some(cid), Some(ltag)),
+            None => (None, None),
+        };
+
+        // Respond 200 OK immediately so retransmissions are absorbed by the NIST cache.
+        if let Ok(mut resp) = request.create_response(200, "OK") {
+            resp.headers
+                .set("Allow", self.config.allow_methods_header());
+            self.send_uas_response(&tx_id, resp, dialog_tag.as_deref(), now);
+        }
+
+        // Lossy UTF-8 decode prevents losing messages from legacy non-UTF-8 PBX scripts.
+        let body = String::from_utf8_lossy(&request.body).into_owned();
+        self.pending_events.push_back(UaEvent::MessageReceived {
+            from,
+            to,
+            content_type: effective_ct,
+            body,
+            call_id: matched_call_id,
+        });
+    }
+
+    fn handle_message_final(
+        &mut self,
+        tx_id: &TransactionId,
+        mut task: OutboundMessageTask,
+        response: SipResponse,
+        now: Instant,
+    ) {
+        let code = response.status_code;
+        if code == 401 || code == 407 {
+            let attempts = task.auth.attempts_for(code);
+            if let Ok((_hdr_name, hdr_val, stale)) =
+                self.compute_auth_header(&response, &Method::Message, &task.target_uri.to_string())
+            {
+                let can_retry = attempts == 0 || (stale && attempts < MAX_STALE_AUTH_RETRIES);
+                if can_retry {
+                    task.auth.record_retry(code, hdr_val);
+                    task.cseq = task.cseq.saturating_add(1);
+                    let target_key = task.target_key.clone();
+                    let msg_id = task.message_id.clone();
+                    // Keep the UDP per-target slot occupied across Digest auth retry.
+                    match self.start_message_task(task, now) {
+                        Ok(()) => return,
+                        Err(err) => {
+                            if self.udp_msg_in_flight.get(&target_key) == Some(tx_id) {
+                                self.udp_msg_in_flight.remove(&target_key);
+                            }
+                            self.pending_events.push_back(UaEvent::MessageStatus {
+                                message_id: msg_id,
+                                status: MessageDeliveryStatus::Failed,
+                                status_code: Some(code),
+                                reason: err.to_string(),
+                            });
+                            self.pump_next_udp_message(&target_key, now);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        let target_key = task.target_key.clone();
+        if self.udp_msg_in_flight.get(&target_key) == Some(tx_id) {
+            self.udp_msg_in_flight.remove(&target_key);
+        }
+        let status = match code {
+            200 => MessageDeliveryStatus::Delivered,
+            201..=299 => MessageDeliveryStatus::Accepted,
+            _ => MessageDeliveryStatus::Failed,
+        };
+        self.pending_events.push_back(UaEvent::MessageStatus {
+            message_id: task.message_id,
+            status,
+            status_code: Some(code),
+            reason: response.reason_phrase,
+        });
+        self.pump_next_udp_message(&target_key, now);
+    }
+
     fn on_inbound_info(&mut self, tx_id: TransactionId, request: SipRequest, now: Instant) {
         let call_id = match self.check_in_dialog_request(&request) {
             InDialogCheck::Valid(cid) => cid,
@@ -6267,6 +6646,10 @@ impl UserAgent {
         }
         if let Some((blf_key, sub_kind)) = self.tx_to_blf.remove(&tx_id) {
             self.handle_blf_subscribe_final(&blf_key, sub_kind, response, now);
+            return;
+        }
+        if let Some(task) = self.active_msg_txs.remove(&tx_id) {
+            self.handle_message_final(&tx_id, task, response, now);
             return;
         }
 
@@ -7795,6 +8178,21 @@ impl UserAgent {
             } else if !is_unsub {
                 self.publish_blf_snapshot_if_changed(&blf_key);
             }
+            return;
+        }
+
+        if let Some(task) = self.active_msg_txs.remove(&tx_id) {
+            let target_key = task.target_key.clone();
+            if self.udp_msg_in_flight.get(&target_key) == Some(&tx_id) {
+                self.udp_msg_in_flight.remove(&target_key);
+            }
+            self.pending_events.push_back(UaEvent::MessageStatus {
+                message_id: task.message_id,
+                status: MessageDeliveryStatus::Failed,
+                status_code: None,
+                reason: "MESSAGE transaction timed out".to_string(),
+            });
+            self.pump_next_udp_message(&target_key, now);
             return;
         }
 
@@ -9442,5 +9840,272 @@ mod tests {
             SipMessage::parse(p),
             Ok(SipMessage::Request(r)) if r.method == Method::Cancel
         )));
+    }
+
+    #[test]
+    fn rfc3428_outbound_message_formats_headers_handles_401_and_status_mapping() {
+        let now = Instant::now();
+        let registrar = SipUri::parse("sip:pbx.local:5060").unwrap();
+        let cfg = UaConfig::new(
+            "1001",
+            "secret1001",
+            "pbx.local",
+            registrar,
+            "127.0.0.1",
+            5070,
+        );
+        let mut ua = UserAgent::new(cfg);
+        let target = SipUri::parse("sip:1002@pbx.local").unwrap();
+        let body = "Код: 4821 — тест";
+        ua.send_message("m-1", target.clone(), body, None, now)
+            .unwrap();
+
+        let pkts = ua.poll_transmit();
+        assert_eq!(pkts.len(), 1);
+        let SipMessage::Request(req1) = SipMessage::parse(&pkts[0]).unwrap() else {
+            panic!("expected SIP MESSAGE request");
+        };
+        assert_eq!(req1.method, Method::Message);
+        assert!(req1.to().unwrap().tag.is_none());
+        assert!(req1.from().unwrap().tag.is_some());
+        assert!(req1.headers.get("Contact").is_none());
+        assert!(req1.headers.get("Allow").unwrap().contains("MESSAGE"));
+        assert_eq!(
+            req1.headers.get("Content-Type"),
+            Some(DEFAULT_MESSAGE_CONTENT_TYPE)
+        );
+        assert_eq!(
+            req1.headers.get("Content-Length"),
+            Some(body.len().to_string().as_str())
+        );
+        assert_eq!(std::str::from_utf8(&req1.body).unwrap(), body);
+
+        let mut r401 = make_resp_from_req(&req1, 401, "Unauthorized", Some("t1"), None);
+        r401.headers.set(
+            "WWW-Authenticate",
+            "Digest realm=\"pbx.local\", nonce=\"abc123\", algorithm=MD5",
+        );
+        assert!(ua
+            .receive_datagram(&r401.to_bytes(), now + Duration::from_millis(20))
+            .is_empty());
+        let pkts2 = ua.poll_transmit();
+        assert_eq!(pkts2.len(), 1);
+        let SipMessage::Request(req2) = SipMessage::parse(&pkts2[0]).unwrap() else {
+            panic!("expected authenticated SIP MESSAGE retry");
+        };
+        assert_eq!(req2.cseq().unwrap().seq, 2);
+        assert_ne!(
+            req2.top_via().unwrap().branch,
+            req1.top_via().unwrap().branch
+        );
+        assert_eq!(req2.call_id().unwrap(), req1.call_id().unwrap());
+        assert!(req2.headers.get("Authorization").is_some());
+
+        let r202 = make_resp_from_req(&req2, 202, "Accepted", Some("t2"), None);
+        let evs = ua.receive_datagram(&r202.to_bytes(), now + Duration::from_millis(40));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            UaEvent::MessageStatus {
+                message_id,
+                status: MessageDeliveryStatus::Accepted,
+                status_code: Some(202),
+                ..
+            } if message_id == "m-1"
+        )));
+
+        // Verify 200 OK maps to Delivered.
+        ua.send_message("m-2", target, "ok", None, now + Duration::from_millis(60))
+            .unwrap();
+        let pkts3 = ua.poll_transmit();
+        let SipMessage::Request(req3) = SipMessage::parse(&pkts3[0]).unwrap() else {
+            panic!("expected second SIP MESSAGE");
+        };
+        let r200 = make_resp_from_req(&req3, 200, "OK", Some("t3"), None);
+        let evs2 = ua.receive_datagram(&r200.to_bytes(), now + Duration::from_millis(80));
+        assert!(evs2.iter().any(|e| matches!(
+            e,
+            UaEvent::MessageStatus {
+                message_id,
+                status: MessageDeliveryStatus::Delivered,
+                status_code: Some(200),
+                ..
+            } if message_id == "m-2"
+        )));
+    }
+
+    #[test]
+    fn rfc3428_udp_1300_byte_limit_enforced_while_tcp_allows_larger_body() {
+        let now = Instant::now();
+        let registrar = SipUri::parse("sip:pbx.local:5060").unwrap();
+        let target = SipUri::parse("sip:1002@pbx.local").unwrap();
+        let big_body = "a".repeat(1250);
+
+        let udp_ua = UaConfig::new(
+            "1001",
+            "secret",
+            "pbx.local",
+            registrar.clone(),
+            "127.0.0.1",
+            5070,
+        );
+        let mut ua_udp = UserAgent::new(udp_ua);
+        assert!(matches!(
+            ua_udp.send_message("too-big", target.clone(), &big_body, None, now),
+            Err(SipError::ParseError(_))
+        ));
+        assert!(ua_udp.poll_transmit().is_empty());
+
+        let tcp_cfg = UaConfig::new("1001", "secret", "pbx.local", registrar, "127.0.0.1", 5070)
+            .with_transport(SipTransport::Tcp);
+        let mut ua_tcp = UserAgent::new(tcp_cfg);
+        assert!(ua_tcp
+            .send_message("big-tcp", target, &big_body, None, now)
+            .is_ok());
+        assert_eq!(ua_tcp.poll_transmit().len(), 1);
+    }
+
+    #[test]
+    fn rfc3428_per_target_udp_queue_serializes_same_peer_across_auth_retry() {
+        let now = Instant::now();
+        let registrar = SipUri::parse("sip:pbx.local:5060").unwrap();
+        let cfg = UaConfig::new(
+            "1001",
+            "secret1001",
+            "pbx.local",
+            registrar,
+            "127.0.0.1",
+            5070,
+        );
+        let mut ua = UserAgent::new(cfg);
+        let t_1002_a = SipUri::parse("sip:1002@pbx.local").unwrap();
+        let t_1002_b = SipUri::parse("sip:1002@PBX.LOCAL").unwrap();
+        let t_1003 = SipUri::parse("sip:1003@pbx.local").unwrap();
+
+        ua.send_message("q-1", t_1002_a, "first", None, now)
+            .unwrap();
+        ua.send_message("q-2", t_1002_b, "second", None, now)
+            .unwrap();
+        // Different target must transmit immediately without waiting for 1002.
+        ua.send_message("q-other", t_1003, "other", None, now)
+            .unwrap();
+
+        let initial = ua.poll_transmit();
+        assert_eq!(initial.len(), 2, "expected q-1 and q-other only");
+        let SipMessage::Request(req1) = SipMessage::parse(&initial[0]).unwrap() else {
+            panic!("expected MESSAGE");
+        };
+        assert_eq!(std::str::from_utf8(&req1.body).unwrap(), "first");
+
+        // 401 retry must keep q-2 queued until q-1 reaches a terminal response.
+        let mut r401 = make_resp_from_req(&req1, 401, "Unauthorized", Some("auth-tag"), None);
+        r401.headers.set(
+            "WWW-Authenticate",
+            "Digest realm=\"pbx.local\", nonce=\"n1\", algorithm=MD5",
+        );
+        let _ = ua.receive_datagram(&r401.to_bytes(), now + Duration::from_millis(10));
+        let retry_pkts = ua.poll_transmit();
+        assert_eq!(retry_pkts.len(), 1);
+        let SipMessage::Request(req1_auth) = SipMessage::parse(&retry_pkts[0]).unwrap() else {
+            panic!("expected authenticated retry");
+        };
+        assert_eq!(std::str::from_utf8(&req1_auth.body).unwrap(), "first");
+
+        // Completing q-1 with 200 OK must release q-2 immediately.
+        let r200 = make_resp_from_req(&req1_auth, 200, "OK", Some("done-tag"), None);
+        let evs = ua.receive_datagram(&r200.to_bytes(), now + Duration::from_millis(20));
+        assert!(evs.iter().any(
+            |e| matches!(e, UaEvent::MessageStatus { message_id, .. } if message_id == "q-1")
+        ));
+        let released = ua.poll_transmit();
+        assert_eq!(released.len(), 1);
+        let SipMessage::Request(req2) = SipMessage::parse(&released[0]).unwrap() else {
+            panic!("expected queued q-2 MESSAGE");
+        };
+        assert_eq!(std::str::from_utf8(&req2.body).unwrap(), "second");
+    }
+
+    #[test]
+    fn rfc3428_inbound_message_dedup_415_and_disabled_405() {
+        let now = Instant::now();
+        let registrar = SipUri::parse("sip:pbx.local:5060").unwrap();
+        let cfg = UaConfig::new(
+            "1002",
+            "secret1002",
+            "pbx.local",
+            registrar.clone(),
+            "127.0.0.1",
+            5072,
+        );
+        let mut ua = UserAgent::new(cfg);
+
+        let build_in = |branch: &str, ctype: &str, body: &str| {
+            let mut req = SipRequest::new(
+                Method::Message,
+                SipUri::parse("sip:1002@127.0.0.1:5072").unwrap(),
+            )
+            .with_body(ctype, body.as_bytes().to_vec());
+            req.headers
+                .add("Via", format!("SIP/2.0/UDP 10.0.0.9:5060;branch={branch}"));
+            req.headers
+                .set("From", "\"Nova\" <sip:pbx@pbx.local>;tag=srv1");
+            req.headers.set("To", "<sip:1002@pbx.local>");
+            req.headers.set("Call-ID", format!("in-msg-{branch}"));
+            req.headers.set("CSeq", "1 MESSAGE");
+            req.headers.set("Max-Forwards", "70");
+            req
+        };
+
+        let msg_ok = build_in("z9hG4bK-msg-1", "text/plain; charset=UTF-8", "Код: 4821");
+        let evs1 = ua.receive_datagram(&msg_ok.to_bytes(), now);
+        assert_eq!(evs1.len(), 1);
+        assert!(matches!(
+            &evs1[0],
+            UaEvent::MessageReceived { body, call_id: None, .. } if body == "Код: 4821"
+        ));
+        let tx1 = ua.poll_transmit();
+        assert_eq!(tx1.len(), 1);
+        let SipMessage::Response(resp1) = SipMessage::parse(&tx1[0]).unwrap() else {
+            panic!("expected 200 OK");
+        };
+        assert_eq!(resp1.status_code, 200);
+        assert!(resp1.to().unwrap().tag.is_some());
+
+        // Retransmit with same Via branch must resend cached 200 OK without duplicating event.
+        let evs_dup = ua.receive_datagram(&msg_ok.to_bytes(), now + Duration::from_millis(500));
+        assert!(evs_dup.is_empty());
+        let tx_dup = ua.poll_transmit();
+        assert_eq!(tx_dup.len(), 1);
+
+        // Unsupported Content-Type returns 415 with Accept: text/plain.
+        let msg_xml = build_in("z9hG4bK-msg-2", "application/xml", "<ping/>");
+        let evs_xml = ua.receive_datagram(&msg_xml.to_bytes(), now + Duration::from_secs(1));
+        assert!(evs_xml.is_empty());
+        let tx_xml = ua.poll_transmit();
+        let SipMessage::Response(resp_xml) = SipMessage::parse(&tx_xml[0]).unwrap() else {
+            panic!("expected 415");
+        };
+        assert_eq!(resp_xml.status_code, 415);
+        assert_eq!(resp_xml.headers.get("Accept"), Some("text/plain"));
+
+        // Disabled messaging omits MESSAGE from Allow and replies 405 Method Not Allowed.
+        let cfg_off = UaConfig::new(
+            "1002",
+            "secret1002",
+            "pbx.local",
+            registrar,
+            "127.0.0.1",
+            5074,
+        )
+        .with_messaging(false);
+        assert!(!cfg_off.allow_methods_header().contains("MESSAGE"));
+        let mut ua_off = UserAgent::new(cfg_off);
+        let evs_off = ua_off.receive_datagram(&msg_ok.to_bytes(), now);
+        assert!(evs_off.is_empty());
+        let tx_off = ua_off.poll_transmit();
+        let SipMessage::Response(resp_off) = SipMessage::parse(&tx_off[0]).unwrap() else {
+            panic!("expected 405");
+        };
+        assert_eq!(resp_off.status_code, 405);
+        assert!(!resp_off.headers.get("Allow").unwrap().contains("MESSAGE"));
     }
 }

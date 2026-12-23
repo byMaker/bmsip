@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.0] - 2026-12-23
+
+### Added
+- **RFC 3428 Out-of-Dialog SIP `MESSAGE` Support (`bmsip-core`, `bmsip-engine`, `bmsip-ffi`, `bmsip-cli`):**
+  - Added opt-in/opt-out `UaConfig::messaging_enabled` (default `true`; `.with_messaging(bool)` on `UaConfig` and `EngineConfig`). When disabled, `MESSAGE` is omitted from `Allow` headers and inbound `MESSAGE` requests receive `405 Method Not Allowed`.
+  - Added `UserAgent::send_message` with `text/plain; charset=UTF-8` default `Content-Type`, byte-exact UTF-8 `Content-Length`, RFC 3428 §4 out-of-dialog headers (no `To`-tag, no `Contact`), automatic `401`/`407` Digest retry (`CSeq + 1`, fresh `Via branch`), RFC 3428 §8 UDP `1300`-byte wire-size guard (`MAX_UDP_MESSAGE_WIRE_BYTES`), reliable TCP/TLS `8192`-byte body limit (`MAX_RELIABLE_MESSAGE_BODY_BYTES`), and per-target UDP congestion queueing (`MAX_QUEUED_UDP_MESSAGES_PER_TARGET = 16`) across Digest retries.
+  - Added `UserAgent::on_inbound_message` over `ServerNonInviteTransaction` (absorbing UDP retransmissions), returning `200 OK` for `text/plain*` (or empty body) with lossy UTF-8 decoding, `415 Unsupported Media Type` with `Accept: text/plain` for unsupported media types, and attaching `call_id: Some(..)` when matching an active `INVITE` dialog.
+  - Added `MessageDeliveryStatus::{Delivered, Accepted, Failed}`, `UaEvent::{MessageStatus, MessageReceived}`, `EngineCommand::SendMessage`, and `EngineEvent::{MessageStatus, MessageReceived}`. Local validation/queue errors emit an immediate `EngineEvent::MessageStatus::Failed` so optimistic callers never remain stuck in a sending state.
+  - Exposed `send_message` and `FfiEventKind::{MessageStatus, MessageReceived}` in `bmsip.udl`, `BmsipClient`, and C99 ABI (`bmsip_client_send_message` in `include/bmsip.h`).
+  - Added `bmsip-cli message` subcommand (`--target`, `--text`, `--wait-reply-secs`, `--domain`) and configured `message_context=messages` + `[messages]` (`MessageSend`) in the Asterisk Docker testbed.
+  - Added deterministic RFC 3428 unit tests (`bmsip-core`, `bmsip-engine`) and live Asterisk integration test `live_asterisk_sip_message_exchange_utf8_auth_and_404`.
+
+### Documentation
+- Synchronized `Cargo.toml`, `CHANGELOG.md`, `README.md`, `ARCHITECTURE.md`, `docs/SDK_GUIDE.md`, and `docs/CLI_AND_TESTING.md` to `0.21.0`.
+
 ## [0.20.2] - 2026-12-23
 
 ### Fixed

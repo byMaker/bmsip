@@ -9,7 +9,7 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use bmsip_engine::bmsip_core::dialog::{RegistrationState, UaConfig};
+use bmsip_engine::bmsip_core::dialog::{MessageDeliveryStatus, RegistrationState, UaConfig};
 use bmsip_engine::bmsip_core::sdp::{RtpCodec, SrtpMode};
 use bmsip_engine::bmsip_core::sip::{ReplacesHeader, SipTransport, SipUri};
 use bmsip_engine::bmsip_media::DtmfDigit;
@@ -121,6 +121,8 @@ pub enum FfiEventKind {
     CallTransferRequested,
     TransferStatus,
     DtmfReceived,
+    MessageStatus,
+    MessageReceived,
     CallTerminated,
     Suspended,
     Resumed,
@@ -147,6 +149,8 @@ impl FfiEventKind {
             Self::CallTransferRequested => "CallTransferRequested",
             Self::TransferStatus => "TransferStatus",
             Self::DtmfReceived => "DtmfReceived",
+            Self::MessageStatus => "MessageStatus",
+            Self::MessageReceived => "MessageReceived",
             Self::CallTerminated => "CallTerminated",
             Self::Suspended => "Suspended",
             Self::Resumed => "Resumed",
@@ -475,6 +479,28 @@ impl BmsipClient {
         })
     }
 
+    pub fn send_message(
+        &self,
+        message_id: String,
+        target_uri: String,
+        body: String,
+    ) -> Result<(), FfiError> {
+        if message_id.trim().is_empty() {
+            return Err(FfiError::InvalidArgument(
+                "message_id must not be empty".to_string(),
+            ));
+        }
+        let uri = SipUri::parse(&target_uri).map_err(|e| {
+            FfiError::InvalidArgument(format!("invalid target_uri '{target_uri}': {e}"))
+        })?;
+        self.send(EngineCommand::SendMessage {
+            message_id,
+            target_uri: uri,
+            body,
+            content_type: None,
+        })
+    }
+
     pub fn notify_network_changed(&self, bind_ip: String, sip_port: u16) -> Result<(), FfiError> {
         let ip: IpAddr = bind_ip
             .parse()
@@ -729,6 +755,39 @@ fn map_engine_event(ev: EngineEvent) -> FfiEvent {
             call_id: Some(call_id),
             detail: Some(digit.to_char().to_string()),
             status_code: None,
+            answered_elsewhere: false,
+            black_box_json: None,
+        },
+        EngineEvent::MessageStatus {
+            message_id,
+            status,
+            status_code,
+            reason,
+        } => {
+            let status_str = match status {
+                MessageDeliveryStatus::Delivered => "delivered",
+                MessageDeliveryStatus::Accepted => "accepted",
+                MessageDeliveryStatus::Failed => "failed",
+            };
+            FfiEvent {
+                kind: FfiEventKind::MessageStatus,
+                call_id: Some(message_id),
+                detail: Some(format!("{status_str}|{reason}")),
+                status_code,
+                answered_elsewhere: false,
+                black_box_json: None,
+            }
+        }
+        EngineEvent::MessageReceived {
+            from,
+            body,
+            call_id,
+            ..
+        } => FfiEvent {
+            kind: FfiEventKind::MessageReceived,
+            call_id,
+            detail: Some(format!("{from}\n{body}")),
+            status_code: Some(200),
             answered_elsewhere: false,
             black_box_json: None,
         },

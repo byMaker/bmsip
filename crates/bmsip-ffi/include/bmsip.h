@@ -111,6 +111,15 @@ int32_t bmsip_client_send_info_dtmf(
     char digit,
     uint32_t duration_ms
 );
+/* Sends an out-of-dialog RFC 3428 SIP MESSAGE (text/plain; charset=UTF-8).
+ * `MessageStatus` event uses `call_id` = `message_id`, `detail` = `"<delivered|accepted|failed>|<reason>"`.
+ * `MessageReceived` event uses `detail` = `"<from_header>\n<body>"`. */
+int32_t bmsip_client_send_message(
+    const BmsipClientHandle *client,
+    const char *message_id,
+    const char *target_uri,
+    const char *body
+);
 int32_t bmsip_client_notify_network_changed(
     const BmsipClientHandle *client,
     const char *bind_ip,

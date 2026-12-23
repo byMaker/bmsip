@@ -1,11 +1,11 @@
 //! MODULE_CONTRACT: Non-blocking `EngineConfig`, `EngineCommand`, and `EngineEvent` contracts for [`crate::SipEngine`].
 //! INVARIANTS: All variants are `Send`; host communication uses asynchronous message passing without callbacks under mutexes.
-//! RFC_REFS: RFC 3261, RFC 3891, RFC 4235, RFC 4733, RFC 5359, RFC 5626.
+//! RFC_REFS: RFC 3261, RFC 3428, RFC 3891, RFC 4235, RFC 4733, RFC 5359, RFC 5626.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use bmsip_core::dialog::{RegistrationState, UaConfig};
+use bmsip_core::dialog::{MessageDeliveryStatus, RegistrationState, UaConfig};
 use bmsip_core::sip::{BlfStatus, ReplacesHeader, SipUri};
 use bmsip_media::{AudioCodecFactory, CodecRegistry, DtmfDigit};
 
@@ -63,6 +63,12 @@ impl EngineConfig {
     /// Enables or disables companion `Event: presence` (RFC 3863/4480 PIDF) subscriptions for BLF targets.
     pub fn with_blf_presence(mut self, enabled: bool) -> Self {
         self.ua_config = self.ua_config.with_blf_presence(enabled);
+        self
+    }
+
+    /// Enables or disables RFC 3428 SIP `MESSAGE` support on the underlying [`UaConfig`].
+    pub fn with_messaging(mut self, enabled: bool) -> Self {
+        self.ua_config = self.ua_config.with_messaging(enabled);
         self
     }
 
@@ -151,6 +157,13 @@ pub enum EngineCommand {
     SetBlfTargets {
         targets: Vec<SipUri>,
     },
+    /// Sends an out-of-dialog RFC 3428 SIP `MESSAGE` (`Content-Type` defaults to `text/plain; charset=UTF-8`).
+    SendMessage {
+        message_id: String,
+        target_uri: SipUri,
+        body: String,
+        content_type: Option<String>,
+    },
     Shutdown,
 }
 
@@ -218,6 +231,21 @@ pub enum EngineEvent {
     DtmfReceived {
         call_id: String,
         digit: DtmfDigit,
+    },
+    /// Terminal delivery status (`Delivered`, `Accepted`, or `Failed`) for an outbound [`EngineCommand::SendMessage`].
+    MessageStatus {
+        message_id: String,
+        status: MessageDeliveryStatus,
+        status_code: Option<u16>,
+        reason: String,
+    },
+    /// Inbound RFC 3428 SIP `MESSAGE` (`text/plain`) accepted by the engine with `200 OK`.
+    MessageReceived {
+        from: String,
+        to: String,
+        content_type: String,
+        body: String,
+        call_id: Option<String>,
     },
     CallTerminated {
         call_id: String,

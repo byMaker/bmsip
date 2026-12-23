@@ -1045,6 +1045,53 @@ impl WorkerCtx {
                         self.push_event(EngineEvent::DtmfReceived { call_id, digit: d });
                     }
                 }
+                UaEvent::MessageStatus {
+                    message_id,
+                    status,
+                    status_code,
+                    reason,
+                } => {
+                    self.recorder.record(
+                        now,
+                        TelemetryCategory::SipRx,
+                        None,
+                        format!(
+                            "SIP MESSAGE status id={message_id} status={status:?} code={status_code:?} reason={reason}"
+                        ),
+                    );
+                    self.push_event(EngineEvent::MessageStatus {
+                        message_id,
+                        status,
+                        status_code,
+                        reason,
+                    });
+                }
+                UaEvent::MessageReceived {
+                    from,
+                    to,
+                    content_type,
+                    body,
+                    call_id,
+                } => {
+                    let from_str = from.to_string();
+                    let to_str = to.to_string();
+                    self.recorder.record(
+                        now,
+                        TelemetryCategory::SipRx,
+                        call_id.as_deref(),
+                        format!(
+                            "received SIP MESSAGE from={from_str} ct={content_type} bytes={}",
+                            body.len()
+                        ),
+                    );
+                    self.push_event(EngineEvent::MessageReceived {
+                        from: from_str,
+                        to: to_str,
+                        content_type,
+                        body,
+                        call_id,
+                    });
+                }
                 UaEvent::ProtocolWarning(msg) => {
                     self.recorder
                         .record(now, TelemetryCategory::Warning, None, msg.clone());
@@ -1777,6 +1824,47 @@ impl WorkerCtx {
                 );
                 if let Err(err) = self.ua.set_blf_targets(targets, now) {
                     self.emit_cmd_error("set_blf_targets", err);
+                }
+            }
+            EngineCommand::SendMessage {
+                message_id,
+                target_uri,
+                body,
+                content_type,
+            } => {
+                let body_len = body.len();
+                match self.ua.send_message(
+                    message_id.clone(),
+                    target_uri.clone(),
+                    body,
+                    content_type.as_deref(),
+                    now,
+                ) {
+                    Ok(()) => {
+                        self.recorder.record(
+                            now,
+                            TelemetryCategory::SipTx,
+                            None,
+                            format!(
+                                "queued/sent SIP MESSAGE id={message_id} to={target_uri} bytes={body_len}"
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        let reason = err.to_string();
+                        self.recorder.record(
+                            now,
+                            TelemetryCategory::Warning,
+                            None,
+                            format!("SIP MESSAGE id={message_id} rejected locally: {reason}"),
+                        );
+                        self.push_event(EngineEvent::MessageStatus {
+                            message_id,
+                            status: bmsip_core::dialog::MessageDeliveryStatus::Failed,
+                            status_code: None,
+                            reason,
+                        });
+                    }
                 }
             }
             EngineCommand::Shutdown => {
@@ -2543,6 +2631,55 @@ mod tests {
         assert!(
             !json.contains("\"rtp_packets_sent\":0"),
             "expected preserved non-zero rtp_packets_sent in black box JSON: {json}"
+        );
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn send_message_local_rejection_emits_failed_status_immediately() {
+        let pbx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pbx_addr = pbx.local_addr().unwrap();
+        let ua_cfg = UaConfig::new(
+            "1001",
+            "secret",
+            "pbx.local",
+            SipUri::parse(&format!("sip:{pbx_addr}")).unwrap(),
+            "127.0.0.1",
+            0,
+        );
+        let eng_cfg = EngineConfig::new(ua_cfg, pbx_addr, "127.0.0.1".parse().unwrap(), 0);
+        let engine = SipEngine::spawn(eng_cfg, Box::new(NullAudioPort::default())).unwrap();
+
+        engine
+            .send_command(EngineCommand::SendMessage {
+                message_id: "too-big-msg".to_string(),
+                target_uri: SipUri::parse("sip:1002@pbx.local").unwrap(),
+                body: "x".repeat(1400),
+                content_type: None,
+            })
+            .unwrap();
+
+        let dl = Instant::now() + Duration::from_secs(2);
+        let mut saw_failed = false;
+        while Instant::now() < dl && !saw_failed {
+            if let Some(EngineEvent::MessageStatus {
+                message_id,
+                status,
+                status_code,
+                reason,
+            }) = engine.recv_event_timeout(Duration::from_millis(50))
+            {
+                if message_id == "too-big-msg" {
+                    assert_eq!(status, bmsip_core::dialog::MessageDeliveryStatus::Failed);
+                    assert_eq!(status_code, None);
+                    assert!(reason.contains("1300"), "unexpected reason: {reason}");
+                    saw_failed = true;
+                }
+            }
+        }
+        assert!(
+            saw_failed,
+            "expected immediate MessageStatus::Failed on oversized UDP MESSAGE"
         );
         engine.shutdown().unwrap();
     }
