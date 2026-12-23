@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.1] - 2026-12-23
+
+### Fixed
+- **Graceful Digest De-REGISTER on `SipEngine` Shutdown (`bmsip-engine`):**
+  - Added a bounded `200 ms` receive/auth drain loop in `EngineCommand::Shutdown` when `RegistrationState::Unregistering` is in flight so `401`/`407` Digest challenges on `REGISTER (Expires: 0)` complete before closing the socket, updating BLF/PIDF peers to `Offline` immediately instead of waiting for registration expiry.
+  - Updated `live_asterisk_blf_dialog_subscription_and_directed_pickup` to verify `eng_1004.shutdown()` directly transitions watcher BLF state back to `Offline`.
+
 ## [0.20.0] - 2026-12-23
 
 ### Added

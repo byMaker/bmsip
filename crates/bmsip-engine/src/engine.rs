@@ -1754,6 +1754,23 @@ impl WorkerCtx {
                 let immediate = self.ua.drain_events();
                 self.handle_ua_events(immediate, now);
                 self.flush_sip_outbound(now);
+                // Allow a brief window to complete 401/407 Digest de-REGISTER so PBXs drop the
+                // contact immediately (updating BLF/PIDF peers to Offline) instead of waiting for expiry.
+                if matches!(
+                    self.ua.registration_state(),
+                    RegistrationState::Unregistering
+                ) {
+                    let grace_deadline = Instant::now() + Duration::from_millis(200);
+                    while matches!(
+                        self.ua.registration_state(),
+                        RegistrationState::Unregistering
+                    ) && Instant::now() < grace_deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(2));
+                        let step_now = Instant::now();
+                        self.pump_sip_rx(step_now);
+                    }
+                }
                 return false;
             }
         }

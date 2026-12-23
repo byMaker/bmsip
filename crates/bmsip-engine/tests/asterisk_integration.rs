@@ -3881,13 +3881,7 @@ fn live_asterisk_blf_dialog_subscription_and_directed_pickup() {
         "expected newly registered hint 1004 to report BlfStatus::Idle via PIDF open"
     );
 
-    eng_1004.send_command(EngineCommand::Unregister).unwrap();
-    let _ = wait_for_engine_event(&eng_1004, Duration::from_secs(5), |e| {
-        matches!(
-            e,
-            EngineEvent::RegistrationChanged(bmsip_core::dialog::RegistrationState::Unregistered)
-        )
-    });
+    // Graceful shutdown must complete Digest 401/407 de-REGISTER automatically so peers see Offline.
     let _ = eng_1004.shutdown();
     assert!(
         wait_for_engine_event(&eng_1001, Duration::from_secs(5), |e| matches!(
