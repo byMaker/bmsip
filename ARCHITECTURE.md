@@ -67,7 +67,7 @@ bmsip-ffi  ──┘                 └─────────────�
 
 1. **Lock-Safe Command/Event Runtime:** Applications push `Command` values into `bmsip-engine` and drain typed `Event` values. Internal locks never span application callbacks, eliminating re-entrant callback deadlocks common in PJSIP.
 2. **Mobile Lifecycle First-Class Primitives:**
-   - `NetworkChanged`: triggers socket rebind, immediate `REGISTER` refresh, and media `re-INVITE` with updated SDP connection address.
+   - `NetworkChanged`: triggers socket rebind (draining previous ephemeral UDP sockets for `35 s`), immediate `REGISTER` refresh, and media `re-INVITE` with updated SDP connection address.
    - `Suspend` / `Resume`: supports PushKit (iOS) / FCM (Android) background wakeups without tearing down state structures.
 3. **Audio PCM Bridge (`AudioPort`):** `bmsip-media` exchanges 20 ms PCM buffers with the host platform so native audio stacks (`VoiceProcessingIO` AudioUnit on iOS, `Oboe`/`VOICE_COMMUNICATION` on Android, PipeWire/ALSA on Linux) provide hardware AEC and Bluetooth routing.
 4. **Per-Call Flight Recorder ("Black Box"):** Ring buffer capturing timestamped SIP wire summaries, FSM state transitions, and RTP jitter/loss counters exportable as structured JSON.
@@ -115,7 +115,8 @@ All workspace crates share a synchronized **SemVer 2.0.0** version in root `Carg
 - **`0.18.0` — Busy Lamp Field (RFC 4235) & Directed Pickup:** Zero-dependency `application/dialog-info+xml` parser (`bmsip-core::sip::dialog_info`), multi-target `Event: dialog` `SUBSCRIBE`/`NOTIFY` FSM (`UserAgent::set_blf_targets`, `UaEvent::BlfUpdated`, `full`/`partial` reconciliation, Digest auth, `Expires: 0` cleanup), `EngineCommand::{SetBlfTargets, DialWithReplaces}`, `EngineEvent::BlfUpdated`, UniFFI/C99 FFI exposure, and Asterisk `res_pjsip` hint + directed `Pickup()` integration coverage.
 - **`0.19.0` — RFC 3326 `answered_elsewhere` on Inbound `CANCEL`:** Multi-header and comma-separated `Reason` header parsing (`SIP;cause=200`, `Q.850;cause=26`), inbound `CANCEL` `Reason` extraction in `UserAgent::on_inbound_cancel`, and `answered_elsewhere: bool` propagation across `UaEvent::CallTerminated`, `EngineEvent::CallTerminated`, and `FfiEvent` (`bmsip.udl` + JSON).
 - **`0.20.0` — Hybrid BLF + PIDF Presence & ACL-Aware Backoff:** Zero-dependency `bmsip-core::sip::pidf` parser (RFC 3863 PIDF, RPID RFC 4480, XPIDF), companion `Event: presence` subscription per BLF target (`with_blf_presence`, default `true`), `BlfStatus::Unavailable` (`403`/`404`/`rejected`/`noresource`), `note: Option<String>` on `BlfUpdated`, silent `489` fallback to pure `Event: dialog`, and RFC 6665 halt / exponential backoff (`60s -> 120s -> 300s -> 900s`).
-- **`0.20.1` — Graceful Digest De-REGISTER Drain on Shutdown (Current):** Bounded `200 ms` `pump_sip_rx` drain in `EngineCommand::Shutdown` so `401`/`407` Digest challenges on `REGISTER (Expires: 0)` complete before socket teardown.
+- **`0.20.1` — Graceful Digest De-REGISTER Drain on Shutdown:** Bounded `200 ms` `pump_sip_rx` drain in `EngineCommand::Shutdown` so `401`/`407` Digest challenges on `REGISTER (Expires: 0)` complete before socket teardown.
+- **`0.20.2` — Resilient Call Hangup Escalation, Instant Media Stop & Ephemeral UDP Drain (Current):** `CANCEL` final-response handling (`481`/`408` and `2xx`-without-`487` `8 * T1` grace escalation to in-dialog `BYE`), client transaction eviction on dialog termination, immediate RTP/RTCP media teardown on `EngineCommand::Hangup` with preserved Flight Recorder RTP counters, and `35 s` draining of previous ephemeral UDP sockets on `NetworkChanged`.
 
 ---
 

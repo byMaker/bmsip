@@ -986,6 +986,11 @@ impl TransactionManager {
         Ok(events)
     }
 
+    /// Aborts and evicts an active client transaction locally without emitting further events.
+    pub fn abort_client_transaction(&mut self, tx_id: &TransactionId) {
+        self.client_txs.remove(tx_id);
+    }
+
     /// Returns the earliest pending timer deadline across all active transactions.
     pub fn poll_timeout(&self) -> Option<Instant> {
         let client_min = self

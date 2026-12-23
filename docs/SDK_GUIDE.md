@@ -96,7 +96,7 @@ let engine_cfg = engine_cfg
 | `Ring { call_id }` | Sends `180 Ringing` on an inbound call |
 | `RingEarlyMedia { call_id }` | Sends `183 Session Progress` with negotiated SDP and starts early RTP TX/RX before `200 OK` |
 | `Answer { call_id }` | Binds (or reuses early-media) RTP socket and replies `200 OK` with intersected SDP answer |
-| `Hangup { call_id }` | Sends `CANCEL` immediately once any `1xx` (`100`+) arrived (or defers until `1xx` per RFC 3261 §9.1), or `BYE` on established dialogs |
+| `Hangup { call_id }` | Immediately stops local RTP/RTCP media (RFC 3261 §15.1.1) and shifts audio focus; sends `CANCEL` once any `1xx` (`100`+) arrived (or defers until `1xx` per RFC 3261 §9.1) with early-dialog `BYE` escalation on `481`/`408` or missing `487`, or sends `BYE` on established dialogs |
 | `Hold { call_id }` / `ResumeCall { call_id }` | Sends in-dialog `re-INVITE` toggling `a=sendonly`/`a=inactive` (hold, muting outbound RTP TX) and `a=sendrecv` (resume) |
 | `Transfer { call_id, target_uri }` | Initiates a blind transfer (`REFER`, RFC 3515) to `target_uri` |
 | `AttendedTransfer { call_id, target_call_id }` | Initiates an attended transfer (`REFER` with `?Replaces=...`, RFC 3891) bridging `call_id` to `target_call_id` |
@@ -201,7 +201,7 @@ Defined in [`crates/bmsip-ffi/src/bmsip.udl`](../crates/bmsip-ffi/src/bmsip.udl)
 When the device moves between networks (e.g., Wi-Fi to LTE):
 
 1. Application issues `EngineCommand::NetworkChanged { new_bind_ip, new_sip_port }` (or `BmsipClient::notify_network_changed`).
-2. `SipEngine` releases the previous SIP sockets first (allowing same-port rebinding such as `5060` without `EADDRINUSE`), drops stale TCP/TLS connections, rebinds both active and early-dialog pending RTP/RTCP sockets onto the new interface, and probes the updated reachable local IP.
+2. `SipEngine` releases fixed-port SIP sockets first (allowing same-port rebinding such as `5060` without `EADDRINUSE`) or drains the prior ephemeral UDP socket (`new_sip_port == 0`) for `35 s` so in-flight responses still arrive, drops stale TCP/TLS connections, rebinds both active and early-dialog pending RTP/RTCP sockets onto the new interface, and probes the updated reachable local IP.
 3. `UserAgent::notify_network_changed` updates advertised `Contact` / SDP IP, triggers an immediate `REGISTER` refresh if registered, updates pending call RTP ports (sending `UPDATE` on early `Ringing` dialogs when supported), and sends an in-dialog `re-INVITE` on active `Established` calls with the updated SDP.
 
 ### 4.2 Background Suspend & Push Wakeup (`Suspend` / `Resume`)

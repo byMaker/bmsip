@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.2] - 2026-12-23
+
+### Fixed
+- **Resilient `CANCEL` Teardown & Early-Dialog `BYE` Escalation (`bmsip-core`):**
+  - Handled `CallTxKind::Cancel` final responses in `UserAgent::on_client_final`: `481`/`408` immediately escalates to an in-dialog `BYE` (bounded by `8 * T1` = `4 s`) when a `remote_tag` was already learned from `180`/`183`, or terminates immediately (`487`) otherwise.
+  - Clamped `cancel_deadline` to `8 * T1` (`4 s`) after receiving `2xx` on `CANCEL`; if `487` never arrives on the `INVITE` transaction while `remote_tag` is known, aborts the lingering client `INVITE` transaction and sends a bounded best-effort `BYE` instead of waiting `32 s`.
+  - Added `TransactionManager::abort_client_transaction` and transaction cleanup on `terminate_call_with_reason` so zombie transactions never linger after dialog termination; preserved RFC 3261 §9.1 pre-`100 Trying` deferred `CANCEL` behavior and `Unmatched2xx` `ACK`-only handling when `BYE` is already in flight.
+- **Immediate Media Teardown on `Hangup` & Ephemeral UDP Drain Socket (`bmsip-engine`):**
+  - `EngineCommand::Hangup` now stops `active_media` / `pending_rtp_sockets` immediately (RFC 3261 §15.1.1), shifts engine audio focus to any remaining non-held call, and stashes final RTP counters (`stopped_media_stats`) so the eventual `CallTerminated` Flight Recorder Black-Box JSON remains accurate.
+  - `SipTransportDriver::rebind` now retains the previous ephemeral UDP socket (`new_sip_port == 0`) in a `35 s` drain slot (`draining_udp`) so in-flight SIP responses (`487`, `200 OK`, `BYE`) targeting the prior `Via` port still arrive.
+
+### Documentation
+- Synchronized `Cargo.toml`, `CHANGELOG.md`, `ARCHITECTURE.md`, and `docs/SDK_GUIDE.md` to `0.20.2`.
+
 ## [0.20.1] - 2026-12-23
 
 ### Fixed

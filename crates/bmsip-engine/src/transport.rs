@@ -1,5 +1,5 @@
 //! MODULE_CONTRACT: Unified non-blocking SIP transport driver supporting UDP, TCP, and `rustls` TLS 1.2–1.3 (`SipTransportDriver`).
-//! INVARIANTS: `#![forbid(unsafe_code)]`; non-blocking TCP connect and TCP/TLS I/O never stall the 20 ms RTP media loop; reuses active client connections for NAT-safe inbound SIP requests; protects the primary registrar peer from LRU eviction; responds to RFC 5626 `\r\n\r\n` keep-alives with `\r\n`; drops all stale TCP/TLS sockets immediately on `rebind()`.
+//! INVARIANTS: `#![forbid(unsafe_code)]`; non-blocking TCP connect and TCP/TLS I/O never stall the 20 ms RTP media loop; reuses active client connections for NAT-safe inbound SIP requests; protects the primary registrar peer from LRU eviction; responds to RFC 5626 `\r\n\r\n` keep-alives with `\r\n`; drops all stale TCP/TLS sockets immediately on `rebind()`, while ephemeral UDP rebinds (`new_sip_port == 0`) drain the prior UDP socket for 35 s so in-flight responses complete cleanly.
 //! RFC_REFS: RFC 3261 Section 18; RFC 5626 Section 4.4.1; RFC 5922.
 
 #![forbid(unsafe_code)]
@@ -25,6 +25,7 @@ const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const UDP_WARN_MIN_INTERVAL: Duration = Duration::from_secs(5);
+const UDP_DRAIN_DURATION: Duration = Duration::from_secs(35);
 const RFC5626_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 const MAX_STREAM_PEERS: usize = 64;
 const MAX_PENDING_CONNECTS: usize = 16;
@@ -379,6 +380,7 @@ impl StreamPeer {
 pub(crate) struct SipTransportDriver {
     mode: SipTransport,
     udp_socket: Option<UdpSocket>,
+    draining_udp: Option<(UdpSocket, Instant)>,
     tcp_listener: Option<TcpListener>,
     connections: HashMap<SocketAddr, StreamPeer>,
     pending_connects: HashMap<SocketAddr, PendingConnect>,
@@ -417,6 +419,7 @@ impl SipTransportDriver {
         Ok(Self {
             mode,
             udp_socket,
+            draining_udp: None,
             tcp_listener,
             connections: HashMap::new(),
             pending_connects: HashMap::new(),
@@ -448,21 +451,34 @@ impl SipTransportDriver {
         self.connections.contains_key(&addr) || self.pending_connects.contains_key(&addr)
     }
 
-    /// Rebinds sockets onto `new_bind_ip:new_sip_port`, dropping any stale TCP/TLS connections immediately.
+    /// Rebinds sockets onto `new_bind_ip:new_sip_port`, dropping stale TCP/TLS connections immediately
+    /// and draining the prior ephemeral UDP socket for 35 s so in-flight responses still arrive.
     pub(crate) fn rebind(
         &mut self,
         new_bind_ip: IpAddr,
         new_sip_port: u16,
         remote_probe: SocketAddr,
     ) -> Result<SocketAddr, EngineError> {
-        // Release old sockets before rebinding so binding the same port (e.g. 5060) on a new interface does not hit EADDRINUSE.
-        self.udp_socket = None;
+        // Release old fixed-port sockets before rebinding so rebinding the same port (e.g. 5060)
+        // on a new interface does not hit EADDRINUSE; preserve ephemeral UDP sockets briefly to drain.
+        let prev_ephemeral_udp = if self.mode == SipTransport::Udp && new_sip_port == 0 {
+            self.udp_socket.take()
+        } else {
+            self.draining_udp = None;
+            self.udp_socket = None;
+            None
+        };
         self.tcp_listener = None;
         self.connections.clear();
         self.pending_connects.clear();
         self.pending_rx.clear();
         let (udp_socket, tcp_listener, local_addr) =
             bind_transport_sockets(self.mode, new_bind_ip, new_sip_port, remote_probe)?;
+        if let Some(old_sock) = prev_ephemeral_udp {
+            if old_sock.local_addr().ok() != Some(local_addr) {
+                self.draining_udp = Some((old_sock, Instant::now() + UDP_DRAIN_DURATION));
+            }
+        }
         self.udp_socket = udp_socket;
         self.tcp_listener = tcp_listener;
         self.protected_peer = remote_probe;
@@ -578,34 +594,25 @@ impl SipTransportDriver {
 
         if self.mode == SipTransport::Udp {
             if let Some(sock) = self.udp_socket.as_ref() {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match sock.recv_from(&mut buf) {
-                        Ok((len, src_addr)) => {
-                            let slice = &buf[..len];
-                            // RFC 5626 §3.5.1 / RFC 3261 §7.5: answer 4-byte CRLF ping with 2-byte CRLF pong
-                            // (zero amplification: 2B < 4B) and silently absorb CRLF-only keep-alive datagrams.
-                            if slice == RFC5626_KEEPALIVE_PING {
-                                let _ = sock.send_to(RFC5626_KEEPALIVE_PONG, src_addr);
-                                continue;
-                            }
-                            if slice.iter().all(|&b| b == b'\r' || b == b'\n') {
-                                continue;
-                            }
-                            received.push((src_addr, slice.to_vec()));
-                        }
-                        Err(e) if is_would_block(&e) => break,
-                        Err(err) => {
-                            let should_warn = self.last_udp_warn_at.is_none_or(|prev| {
-                                now.saturating_duration_since(prev) >= UDP_WARN_MIN_INTERVAL
-                            });
-                            if should_warn {
-                                self.last_udp_warn_at = Some(now);
-                                warnings.push(format!("SIP UDP recv error: {err}"));
-                            }
-                            break;
-                        }
-                    }
+                drain_udp_socket(
+                    sock,
+                    now,
+                    &mut self.last_udp_warn_at,
+                    &mut received,
+                    &mut warnings,
+                );
+            }
+            if let Some((old_sock, expire_at)) = self.draining_udp.as_ref() {
+                if now < *expire_at {
+                    drain_udp_socket(
+                        old_sock,
+                        now,
+                        &mut self.last_udp_warn_at,
+                        &mut received,
+                        &mut warnings,
+                    );
+                } else {
+                    self.draining_udp = None;
                 }
             }
             return (received, warnings);
@@ -818,9 +825,81 @@ fn resolve_reachable_ip(bound_ip: IpAddr, remote_probe: SocketAddr) -> Result<Ip
     }
 }
 
+fn drain_udp_socket(
+    sock: &UdpSocket,
+    now: Instant,
+    last_udp_warn_at: &mut Option<Instant>,
+    received: &mut Vec<(SocketAddr, Vec<u8>)>,
+    warnings: &mut Vec<String>,
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match sock.recv_from(&mut buf) {
+            Ok((len, src_addr)) => {
+                let slice = &buf[..len];
+                // RFC 5626 §3.5.1 / RFC 3261 §7.5: answer 4-byte CRLF ping with 2-byte CRLF pong
+                // (zero amplification: 2B < 4B) and silently absorb CRLF-only keep-alive datagrams.
+                if slice == RFC5626_KEEPALIVE_PING {
+                    let _ = sock.send_to(RFC5626_KEEPALIVE_PONG, src_addr);
+                    continue;
+                }
+                if slice.iter().all(|&b| b == b'\r' || b == b'\n') {
+                    continue;
+                }
+                received.push((src_addr, slice.to_vec()));
+            }
+            Err(e) if is_would_block(&e) => break,
+            Err(err) => {
+                let should_warn = last_udp_warn_at.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= UDP_WARN_MIN_INTERVAL
+                });
+                if should_warn {
+                    *last_udp_warn_at = Some(now);
+                    warnings.push(format!("SIP UDP recv error: {err}"));
+                }
+                break;
+            }
+        }
+    }
+}
+
 fn is_would_block(err: &io::Error) -> bool {
     matches!(
         err.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_ephemeral_rebind_drains_late_responses_on_previous_port() {
+        let probe_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let probe_addr = probe_sock.local_addr().unwrap();
+        let mut driver = SipTransportDriver::new(
+            SipTransport::Udp,
+            IpAddr::from([127, 0, 0, 1]),
+            0,
+            probe_addr,
+            "127.0.0.1".to_string(),
+            &TlsConfig::default(),
+        )
+        .unwrap();
+
+        let old_addr = driver.local_addr();
+        let new_addr = driver
+            .rebind(IpAddr::from([127, 0, 0, 1]), 0, probe_addr)
+            .unwrap();
+        assert_ne!(old_addr, new_addr);
+
+        let payload = b"SIP/2.0 487 Request Terminated\r\nContent-Length: 0\r\n\r\n";
+        probe_sock.send_to(payload, old_addr).unwrap();
+        let (msgs, warnings) = driver.poll_rx(Instant::now());
+        assert!(warnings.is_empty());
+        assert!(msgs
+            .iter()
+            .any(|(src, bytes)| *src == probe_addr && bytes == payload));
+    }
 }

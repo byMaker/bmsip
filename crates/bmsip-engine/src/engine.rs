@@ -322,6 +322,7 @@ struct WorkerCtx {
     recorder: FlightRecorder,
     pending_rtp_sockets: HashMap<String, (UdpSocket, Option<UdpSocket>)>,
     active_media: HashMap<String, CallMediaRuntime>,
+    stopped_media_stats: HashMap<String, (u32, u32, i32, u32)>,
     call_order: Vec<String>,
     focused_call_id: Option<String>,
     inbound_tx_sources: HashMap<(String, String, String), (SocketAddr, u64)>,
@@ -1325,6 +1326,38 @@ impl WorkerCtx {
         });
     }
 
+    fn stop_call_media_early(&mut self, call_id: &str, now: Instant) {
+        self.pending_rtp_sockets.remove(call_id);
+        if let Some(media) = self.active_media.remove(call_id) {
+            let stats = media.session.stats();
+            self.stopped_media_stats.insert(
+                call_id.to_string(),
+                (
+                    media.rtp_packets_sent,
+                    stats.received_count(),
+                    stats.cumulative_lost(),
+                    stats.jitter(),
+                ),
+            );
+            self.recorder.record(
+                now,
+                TelemetryCategory::DialogFsm,
+                Some(call_id),
+                "stopped local RTP/RTCP media immediately on hangup".to_string(),
+            );
+        }
+        self.call_order.retain(|id| id != call_id);
+        if self.focused_call_id.as_deref() == Some(call_id) {
+            self.focused_call_id = self
+                .call_order
+                .iter()
+                .rev()
+                .find(|id| self.active_media.get(*id).is_some_and(|m| !m.local_hold))
+                .or_else(|| self.call_order.last())
+                .cloned();
+        }
+    }
+
     fn on_call_terminated(
         &mut self,
         call_id: &str,
@@ -1349,7 +1382,10 @@ impl WorkerCtx {
                     stats.jitter(),
                 )
             }
-            None => (0, 0, 0, 0),
+            None => self
+                .stopped_media_stats
+                .remove(call_id)
+                .unwrap_or((0, 0, 0, 0)),
         };
         self.recorder.record(
             now,
@@ -1540,11 +1576,14 @@ impl WorkerCtx {
                     }
                 }
             }
-            EngineCommand::Hangup { call_id } => {
-                if let Err(err) = self.ua.hangup(&call_id, now) {
+            EngineCommand::Hangup { call_id } => match self.ua.hangup(&call_id, now) {
+                Ok(()) => {
+                    self.stop_call_media_early(&call_id, now);
+                }
+                Err(err) => {
                     self.emit_cmd_error("hangup", err);
                 }
-            }
+            },
             EngineCommand::Hold { call_id } => {
                 if let Err(err) = self.ua.hold(&call_id, now) {
                     self.emit_cmd_error("hold", err);
@@ -1745,6 +1784,8 @@ impl WorkerCtx {
                 for cid in self.ua.active_call_ids() {
                     let _ = self.ua.hangup(&cid, now);
                 }
+                self.active_media.clear();
+                self.stopped_media_stats.clear();
                 if matches!(
                     self.ua.registration_state(),
                     RegistrationState::Registered { .. } | RegistrationState::Registering
@@ -2130,6 +2171,7 @@ fn run_worker(
         recorder: FlightRecorder::new(now, config.telemetry_capacity),
         pending_rtp_sockets: HashMap::new(),
         active_media: HashMap::new(),
+        stopped_media_stats: HashMap::new(),
         call_order: Vec::new(),
         focused_call_id: None,
         inbound_tx_sources: HashMap::new(),
@@ -2378,5 +2420,130 @@ fn summarize_sip_datagram(raw: &[u8]) -> Option<(Option<String>, String)> {
                 format!("{} {} ({cseq})", resp.status_code, resp.reason_phrase),
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NullAudioPort;
+    use bmsip_core::dialog::UaConfig;
+    use bmsip_core::sip::SipMessage;
+
+    #[test]
+    fn hangup_command_stops_active_media_immediately_and_preserves_black_box_rtp_stats() {
+        let pbx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        pbx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let pbx_addr = pbx.local_addr().unwrap();
+
+        let pbx_rtp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pbx_rtp_port = pbx_rtp.local_addr().unwrap().port();
+
+        let registrar_uri = SipUri::parse(&format!("sip:{pbx_addr}")).unwrap();
+        let ua_cfg = UaConfig::new("1001", "secret", "127.0.0.1", registrar_uri, "127.0.0.1", 0);
+        let cfg = EngineConfig::new(ua_cfg, pbx_addr, IpAddr::from([127, 0, 0, 1]), 0);
+        let engine = SipEngine::spawn(cfg, Box::new(NullAudioPort::default())).unwrap();
+
+        let target = SipUri::parse("sip:4499@127.0.0.1").unwrap();
+        engine
+            .send_command(EngineCommand::Dial { target_uri: target })
+            .unwrap();
+
+        let mut buf = [0u8; 4096];
+        let (len, uac_addr) = pbx.recv_from(&mut buf).unwrap();
+        let SipMessage::Request(inv_req) = SipMessage::parse(&buf[..len]).unwrap() else {
+            panic!("expected INVITE");
+        };
+        assert_eq!(inv_req.method, Method::Invite);
+
+        // Reply 183 Session Progress with SDP pointing at pbx_rtp so active_media starts.
+        let sdp = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {pbx_rtp_port} RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\na=sendrecv\r\n"
+        );
+        let mut r183 = inv_req.create_response(183, "Session Progress").unwrap();
+        let mut to = r183.to().unwrap();
+        to.tag = Some("early-tag".to_string());
+        r183.headers.set("To", to.to_string());
+        r183.headers
+            .set("Contact", format!("<sip:4499@{pbx_addr}>"));
+        r183 = r183.with_body("application/sdp", sdp.into_bytes());
+        pbx.send_to(&r183.to_bytes(), uac_addr).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_early = false;
+        let mut found_cid = None;
+        while Instant::now() < deadline && !got_early {
+            if let Some(ev) = engine.recv_event_timeout(Duration::from_millis(50)) {
+                match ev {
+                    EngineEvent::OutboundCallStarted { call_id: cid } => {
+                        found_cid = Some(cid);
+                    }
+                    EngineEvent::EarlyMediaStarted { call_id: cid, .. } => {
+                        found_cid = Some(cid);
+                        got_early = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(got_early, "expected EarlyMediaStarted");
+        let call_id = found_cid.unwrap();
+
+        // Allow at least a couple of 20 ms outbound RTP frames to be sent.
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Send Hangup WITHOUT answering CANCEL/487 yet: media must stop immediately while signaling stays pending.
+        engine
+            .send_command(EngineCommand::Hangup {
+                call_id: call_id.clone(),
+            })
+            .unwrap();
+
+        // Read the CANCEL emitted by the engine.
+        let (clen, _) = pbx.recv_from(&mut buf).unwrap();
+        let SipMessage::Request(cancel_req) = SipMessage::parse(&buf[..clen]).unwrap() else {
+            panic!("expected CANCEL");
+        };
+        assert_eq!(cancel_req.method, Method::Cancel);
+
+        // Drain any RTP packet already in flight, then confirm no new RTP packets are sent while CANCEL is pending.
+        pbx_rtp.set_nonblocking(true).unwrap();
+        let mut rtp_buf = [0u8; 2048];
+        while pbx_rtp.recv_from(&mut rtp_buf).is_ok() {}
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            pbx_rtp.recv_from(&mut rtp_buf).is_err(),
+            "no RTP packets must be transmitted after EngineCommand::Hangup"
+        );
+
+        // Now complete CANCEL (200 OK) + INVITE (487 Request Terminated).
+        let r200 = cancel_req.create_response(200, "OK").unwrap();
+        pbx.send_to(&r200.to_bytes(), uac_addr).unwrap();
+        let mut r487 = inv_req.create_response(487, "Request Terminated").unwrap();
+        let mut to487 = r487.to().unwrap();
+        to487.tag = Some("early-tag".to_string());
+        r487.headers.set("To", to487.to_string());
+        pbx.send_to(&r487.to_bytes(), uac_addr).unwrap();
+
+        let mut terminated_json = None;
+        let term_dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < term_dl && terminated_json.is_none() {
+            if let Some(EngineEvent::CallTerminated {
+                call_id: cid,
+                black_box_json,
+                ..
+            }) = engine.recv_event_timeout(Duration::from_millis(50))
+            {
+                if cid == call_id {
+                    terminated_json = Some(black_box_json);
+                }
+            }
+        }
+        let json = terminated_json.expect("expected CallTerminated event");
+        assert!(
+            !json.contains("\"rtp_packets_sent\":0"),
+            "expected preserved non-zero rtp_packets_sent in black box JSON: {json}"
+        );
+        engine.shutdown().unwrap();
     }
 }

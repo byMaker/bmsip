@@ -748,6 +748,8 @@ struct CallSession {
     session_expire_at: Option<Instant>,
     session_timer_retries: u8,
     cancel_deadline: Option<Instant>,
+    cancel_2xx_received: bool,
+    bye_deadline: Option<Instant>,
     pending_reinvite_rollback: Option<PendingReInviteRollback>,
     pending_glare_retry: Option<PendingGlareRetry>,
     glare_attempts: u8,
@@ -1326,6 +1328,8 @@ impl UserAgent {
             session_expire_at: None,
             session_timer_retries: 0,
             cancel_deadline: None,
+            cancel_2xx_received: false,
+            bye_deadline: None,
             pending_reinvite_rollback: None,
             pending_glare_retry: None,
             glare_attempts: 0,
@@ -2711,6 +2715,7 @@ impl UserAgent {
             .filter_map(|c| c.session_expire_at)
             .min();
         let cancel_dl = self.calls.values().filter_map(|c| c.cancel_deadline).min();
+        let bye_dl = self.calls.values().filter_map(|c| c.bye_deadline).min();
 
         let rel1xx_dl = self
             .calls
@@ -2738,6 +2743,7 @@ impl UserAgent {
             se_refresh_dl,
             se_expire_dl,
             cancel_dl,
+            bye_dl,
         ]
         .into_iter()
         .flatten()
@@ -3057,12 +3063,55 @@ impl UserAgent {
             }
         }
 
-        let expired_cancels: Vec<String> = self
+        let expired_cancels: Vec<(String, bool)> = self
             .calls
             .iter()
             .filter_map(|(id, call)| {
                 if call.state == CallState::Cancelling
                     && call.cancel_deadline.is_some_and(|dl| now >= dl)
+                {
+                    Some((
+                        id.clone(),
+                        call.cancel_2xx_received && call.remote_tag.is_some(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let grace = self.cancel_grace_duration();
+        for (call_id, escalate_to_bye) in expired_cancels {
+            if escalate_to_bye {
+                // UAS accepted CANCEL with 2xx yet never sent 487 (e.g. RFC 6026 race or dropped 487).
+                // Evict the lingering Proceeding ICT and send a bounded best-effort in-dialog BYE.
+                if let Some(call) = self.calls.get_mut(&call_id) {
+                    if let Some(inv_tx) = call.active_invite_tx.take() {
+                        self.transactions.abort_client_transaction(&inv_tx);
+                    }
+                    call.active_invite_req = None;
+                    call.cancel_deadline = None;
+                }
+                let _ = self.send_bye_for_call(&call_id, None, now);
+                if let Some(call) = self.calls.get_mut(&call_id) {
+                    call.bye_deadline = Some(now + grace);
+                }
+            } else {
+                let reason_hdr = ReasonHeader::sip(408, "Request Timeout");
+                self.terminate_call_with_reason(
+                    &call_id,
+                    Some(408),
+                    "CANCEL final response timeout".to_string(),
+                    Some(reason_hdr),
+                );
+            }
+        }
+
+        let expired_byes: Vec<String> = self
+            .calls
+            .iter()
+            .filter_map(|(id, call)| {
+                if call.state == CallState::Terminating
+                    && call.bye_deadline.is_some_and(|dl| now >= dl)
                 {
                     Some(id.clone())
                 } else {
@@ -3070,13 +3119,12 @@ impl UserAgent {
                 }
             })
             .collect();
-        for call_id in expired_cancels {
-            let reason_hdr = ReasonHeader::sip(408, "Request Timeout");
+        for call_id in expired_byes {
             self.terminate_call_with_reason(
                 &call_id,
-                Some(408),
-                "CANCEL final response timeout".to_string(),
-                Some(reason_hdr),
+                Some(487),
+                "Request Terminated".to_string(),
+                None,
             );
         }
 
@@ -3938,6 +3986,14 @@ impl UserAgent {
         ack
     }
 
+    fn cancel_grace_duration(&self) -> Duration {
+        self.config
+            .timers
+            .t1
+            .clamp(Duration::from_millis(1), Duration::from_secs(60))
+            .saturating_mul(8)
+    }
+
     fn send_cancel_for_call_with_reason(
         &mut self,
         call_id: &str,
@@ -3957,6 +4013,7 @@ impl UserAgent {
                 .ok_or_else(|| SipError::TransactionError(format!("unknown call {call_id}")))?;
             call.state = CallState::Cancelling;
             call.cancel_deadline = Some(cancel_dl);
+            call.cancel_2xx_received = false;
             call.pending_cancel = false;
             call.pending_cancel_reason = None;
             call.active_invite_req.clone().ok_or_else(|| {
@@ -4023,6 +4080,8 @@ impl UserAgent {
             call.session_refresh_at = None;
             call.session_expire_at = None;
             call.cancel_deadline = None;
+            call.cancel_2xx_received = false;
+            call.bye_deadline = None;
             call.pending_reliable_1xx = None;
             call.pending_glare_retry = None;
             call.awaiting_ack = None;
@@ -4420,6 +4479,8 @@ impl UserAgent {
             session_expire_at: None,
             session_timer_retries: 0,
             cancel_deadline: None,
+            cancel_2xx_received: false,
+            bye_deadline: None,
             pending_reinvite_rollback: None,
             pending_glare_retry: None,
             glare_attempts: 0,
@@ -6223,7 +6284,10 @@ impl UserAgent {
                     now,
                 );
             }
-            CallTxKind::Cancel | CallTxKind::Prack | CallTxKind::Notify => {}
+            CallTxKind::Cancel => {
+                self.handle_cancel_final(&call_id, response, now);
+            }
+            CallTxKind::Prack | CallTxKind::Notify => {}
             CallTxKind::Update => {
                 self.handle_update_final(&call_id, &tx_id, response, now);
             }
@@ -6763,6 +6827,8 @@ impl UserAgent {
                 call.pending_cancel = false;
                 call.pending_cancel_reason = None;
                 call.cancel_deadline = None;
+                call.cancel_2xx_received = false;
+                call.bye_deadline = None;
                 call.pending_reinvite_rollback = None;
                 call.pending_glare_retry = None;
                 call.glare_attempts = 0;
@@ -7100,6 +7166,56 @@ impl UserAgent {
 
         let reason_header = extract_reason_header(&response.headers);
         self.terminate_call_with_reason(call_id, Some(code), response.reason_phrase, reason_header);
+    }
+
+    fn handle_cancel_final(&mut self, call_id: &str, response: SipResponse, now: Instant) {
+        if !self
+            .calls
+            .get(call_id)
+            .is_some_and(|c| c.state == CallState::Cancelling)
+        {
+            return;
+        }
+        let code = response.status_code;
+        let grace = self.cancel_grace_duration();
+
+        if (200..300).contains(&code) {
+            if let Some(call) = self.calls.get_mut(call_id) {
+                call.cancel_2xx_received = true;
+                let short_dl = now + grace;
+                call.cancel_deadline = Some(match call.cancel_deadline {
+                    Some(existing) => existing.min(short_dl),
+                    None => short_dl,
+                });
+            }
+        } else if code == 481 || code == 408 {
+            let has_remote_tag = if let Some(call) = self.calls.get_mut(call_id) {
+                if let Some(inv_tx) = call.active_invite_tx.take() {
+                    self.transactions.abort_client_transaction(&inv_tx);
+                }
+                call.active_invite_req = None;
+                call.cancel_deadline = None;
+                call.cancel_2xx_received = false;
+                call.remote_tag.is_some()
+            } else {
+                return;
+            };
+            if has_remote_tag {
+                // Early/confirmed dialog tag already known (e.g. from 180/183): escalate to BYE so
+                // a peer that already answered (lost 200 OK) does not stay off-hook.
+                let _ = self.send_bye_for_call(call_id, None, now);
+                if let Some(call) = self.calls.get_mut(call_id) {
+                    call.bye_deadline = Some(now + grace);
+                }
+            } else {
+                self.terminate_call_with_reason(
+                    call_id,
+                    Some(487),
+                    "Request Terminated".to_string(),
+                    None,
+                );
+            }
+        }
     }
 
     fn handle_update_final(
@@ -7485,25 +7601,33 @@ impl UserAgent {
         }
         let resp_to_tag = response.to().ok().and_then(|t| t.tag);
 
+        let mut bye_already_sent_for_dialog = false;
         if let Some(call) = self.calls.get(&call_id) {
             if resp_to_tag.is_some() && resp_to_tag == call.remote_tag {
                 if let Some(ack) = &call.last_ack_for_2xx {
                     if ack.cseq().ok().map(|c| c.seq) == Some(cseq.seq) {
                         let _ = self.transactions.send_ack_for_2xx(ack.clone());
                     }
+                    return;
                 }
-                return;
+                if call.state == CallState::Terminating && call.active_bye_tx.is_some() {
+                    bye_already_sent_for_dialog = true;
+                }
             }
         }
 
         // RFC 3261 §13.2.2.4 / RFC 6026: Unmatched 2xx for a forked or late leg MUST be ACKed
         // with its own To-tag/Contact/Record-Route and immediately torn down with BYE.
         let (fallback_target, bye_cseq) = if let Some(call) = self.calls.get_mut(&call_id) {
-            call.local_cseq += 1;
-            (
-                Some(call.remote_uri.clone()),
-                call.local_cseq.max(cseq.seq.saturating_add(1)),
-            )
+            if bye_already_sent_for_dialog {
+                (Some(call.remote_target.clone()), call.local_cseq)
+            } else {
+                call.local_cseq += 1;
+                (
+                    Some(call.remote_uri.clone()),
+                    call.local_cseq.max(cseq.seq.saturating_add(1)),
+                )
+            }
         } else {
             (None, cseq.seq.saturating_add(1))
         };
@@ -7545,6 +7669,13 @@ impl UserAgent {
         ack.headers
             .set("CSeq", CSeq::new(cseq.seq, Method::Ack).to_string());
         ack.headers.set("Max-Forwards", "70");
+        if bye_already_sent_for_dialog {
+            if let Some(call) = self.calls.get_mut(&call_id) {
+                call.last_ack_for_2xx = Some(ack.clone());
+            }
+            let _ = self.transactions.send_ack_for_2xx(ack);
+            return;
+        }
         let _ = self.transactions.send_ack_for_2xx(ack);
 
         let bye_branch = self.next_branch();
@@ -7720,6 +7851,15 @@ impl UserAgent {
                     .as_ref()
                     .is_some_and(ReasonHeader::is_answered_elsewhere);
             call.state = CallState::Terminated;
+            if let Some(tx) = call.active_invite_tx.take() {
+                self.transactions.abort_client_transaction(&tx);
+            }
+            if let Some(tx) = call.active_update_tx.take() {
+                self.transactions.abort_client_transaction(&tx);
+            }
+            if let Some(tx) = call.active_bye_tx.take() {
+                self.transactions.abort_client_transaction(&tx);
+            }
             self.tx_to_call.retain(|_, (cid, _)| cid != call_id);
             self.pending_events.push_back(UaEvent::CallTerminated {
                 call_id: call_id.to_string(),
@@ -9072,5 +9212,235 @@ mod tests {
                 && !(r.uri.user.as_deref() == Some("1003")
                     && r.headers.get("Event") == Some("presence"))
         }));
+    }
+
+    fn make_cancel_test_ua() -> UserAgent {
+        let registrar = SipUri::parse("sip:10.0.0.1:5060").unwrap();
+        let cfg = UaConfig::new("1001", "secret", "pbx.local", registrar, "10.0.0.2", 5060);
+        UserAgent::new(cfg)
+    }
+
+    fn make_resp_from_req(
+        req: &SipRequest,
+        code: u16,
+        reason: &str,
+        to_tag: Option<&str>,
+        sdp_body: Option<&str>,
+    ) -> SipResponse {
+        let mut resp = req.create_response(code, reason).unwrap();
+        if let Some(tag) = to_tag {
+            let mut to = resp.to().unwrap();
+            to.tag = Some(tag.to_string());
+            resp.headers.set("To", to.to_string());
+        }
+        if code == 183 || (200..300).contains(&code) {
+            resp.headers
+                .set("Contact", "<sip:4499@10.0.0.1:5060>".to_string());
+        }
+        if let Some(sdp) = sdp_body {
+            resp = resp.with_body("application/sdp", sdp.as_bytes().to_vec());
+        }
+        resp
+    }
+
+    const EARLY_ANSWER_SDP: &str = "v=0\r\no=- 1 1 IN IP4 10.0.0.1\r\ns=-\r\nc=IN IP4 10.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\na=sendrecv\r\n";
+
+    #[test]
+    fn cancel_481_with_early_dialog_tag_escalates_to_bye_and_emits_single_terminated() {
+        let now = Instant::now();
+        let mut ua = make_cancel_test_ua();
+        let cid = ua
+            .dial(SipUri::parse("sip:4499@pbx.local").unwrap(), 30000, now)
+            .unwrap();
+        let inv_raw = ua.poll_transmit();
+        let SipMessage::Request(inv_req) = SipMessage::parse(&inv_raw[0]).unwrap() else {
+            panic!("expected INVITE");
+        };
+
+        let r183 = make_resp_from_req(
+            &inv_req,
+            183,
+            "Session Progress",
+            Some("rtag-early"),
+            Some(EARLY_ANSWER_SDP),
+        );
+        let _ = ua.receive_datagram(&r183.to_bytes(), now + Duration::from_millis(50));
+
+        ua.hangup(&cid, now + Duration::from_secs(1)).unwrap();
+        let cancel_pkts = ua.poll_transmit();
+        let SipMessage::Request(cancel_req) = SipMessage::parse(&cancel_pkts[0]).unwrap() else {
+            panic!("expected CANCEL");
+        };
+        assert_eq!(cancel_req.method, Method::Cancel);
+
+        let r481 = make_resp_from_req(
+            &cancel_req,
+            481,
+            "Call/Transaction Does Not Exist",
+            None,
+            None,
+        );
+        let events = ua.receive_datagram(&r481.to_bytes(), now + Duration::from_millis(1050));
+        assert!(events
+            .iter()
+            .all(|e| !matches!(e, UaEvent::CallTerminated { .. })));
+
+        let bye_pkts = ua.poll_transmit();
+        let SipMessage::Request(bye_req) = SipMessage::parse(&bye_pkts[0]).unwrap() else {
+            panic!("expected escalated BYE");
+        };
+        assert_eq!(bye_req.method, Method::Bye);
+        assert_eq!(bye_req.to().unwrap().tag.as_deref(), Some("rtag-early"));
+
+        let r200_bye = make_resp_from_req(&bye_req, 200, "OK", Some("rtag-early"), None);
+        let term_events =
+            ua.receive_datagram(&r200_bye.to_bytes(), now + Duration::from_millis(1100));
+        let term_count = term_events
+            .iter()
+            .filter(|e| matches!(e, UaEvent::CallTerminated { call_id, .. } if call_id == &cid))
+            .count();
+        assert_eq!(term_count, 1);
+
+        // Ensure subsequent timeout ticks emit zero duplicate CallTerminated events.
+        let late_events = ua.handle_timeout(now + Duration::from_secs(40));
+        assert!(late_events
+            .iter()
+            .all(|e| !matches!(e, UaEvent::CallTerminated { .. })));
+    }
+
+    #[test]
+    fn cancel_481_without_remote_tag_terminates_immediately() {
+        let now = Instant::now();
+        let mut ua = make_cancel_test_ua();
+        let cid = ua
+            .dial(SipUri::parse("sip:4499@pbx.local").unwrap(), 30000, now)
+            .unwrap();
+        let inv_raw = ua.poll_transmit();
+        let SipMessage::Request(inv_req) = SipMessage::parse(&inv_raw[0]).unwrap() else {
+            panic!("expected INVITE");
+        };
+
+        let r100 = make_resp_from_req(&inv_req, 100, "Trying", None, None);
+        let _ = ua.receive_datagram(&r100.to_bytes(), now + Duration::from_millis(20));
+
+        ua.hangup(&cid, now + Duration::from_millis(100)).unwrap();
+        let cancel_pkts = ua.poll_transmit();
+        let SipMessage::Request(cancel_req) = SipMessage::parse(&cancel_pkts[0]).unwrap() else {
+            panic!("expected CANCEL");
+        };
+
+        let r481 = make_resp_from_req(
+            &cancel_req,
+            481,
+            "Call/Transaction Does Not Exist",
+            None,
+            None,
+        );
+        let events = ua.receive_datagram(&r481.to_bytes(), now + Duration::from_millis(150));
+        assert!(
+            ua.poll_transmit().is_empty(),
+            "must not send BYE without remote tag"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            UaEvent::CallTerminated {
+                call_id,
+                status_code: Some(487),
+                ..
+            } if call_id == &cid
+        )));
+    }
+
+    #[test]
+    fn cancel_200_ok_without_487_escalates_after_short_grace_and_terminates_once() {
+        let now = Instant::now();
+        let mut ua = make_cancel_test_ua();
+        let cid = ua
+            .dial(SipUri::parse("sip:4499@pbx.local").unwrap(), 30000, now)
+            .unwrap();
+        let inv_raw = ua.poll_transmit();
+        let SipMessage::Request(inv_req) = SipMessage::parse(&inv_raw[0]).unwrap() else {
+            panic!("expected INVITE");
+        };
+
+        let r183 = make_resp_from_req(
+            &inv_req,
+            183,
+            "Session Progress",
+            Some("rtag-grace"),
+            Some(EARLY_ANSWER_SDP),
+        );
+        let _ = ua.receive_datagram(&r183.to_bytes(), now + Duration::from_millis(50));
+
+        ua.hangup(&cid, now + Duration::from_secs(1)).unwrap();
+        let cancel_pkts = ua.poll_transmit();
+        let SipMessage::Request(cancel_req) = SipMessage::parse(&cancel_pkts[0]).unwrap() else {
+            panic!("expected CANCEL");
+        };
+
+        let r200_cancel = make_resp_from_req(&cancel_req, 200, "OK", Some("rtag-grace"), None);
+        let evs = ua.receive_datagram(&r200_cancel.to_bytes(), now + Duration::from_millis(1050));
+        assert!(evs
+            .iter()
+            .all(|e| !matches!(e, UaEvent::CallTerminated { .. })));
+
+        // Advance past 8 * T1 (4 s) grace window without receiving 487: expect escalated BYE.
+        let evs_grace = ua.handle_timeout(now + Duration::from_millis(5100));
+        assert!(evs_grace
+            .iter()
+            .all(|e| !matches!(e, UaEvent::CallTerminated { .. })));
+        let bye_pkts = ua.poll_transmit();
+        assert!(bye_pkts.iter().any(|p| matches!(
+            SipMessage::parse(p),
+            Ok(SipMessage::Request(r)) if r.method == Method::Bye
+        )));
+
+        // Advance past BYE grace window (another 4 s) with no server reply: terminates cleanly at ~9 s (far below 32 s).
+        let evs_done = ua.handle_timeout(now + Duration::from_millis(9200));
+        let term_count = evs_done
+            .iter()
+            .filter(|e| matches!(e, UaEvent::CallTerminated { call_id, status_code: Some(487), .. } if call_id == &cid))
+            .count();
+        assert_eq!(term_count, 1);
+
+        let evs_later = ua.handle_timeout(now + Duration::from_secs(60));
+        assert!(evs_later
+            .iter()
+            .all(|e| !matches!(e, UaEvent::CallTerminated { .. })));
+    }
+
+    #[test]
+    fn hangup_before_100_trying_defers_cancel_until_first_provisional() {
+        let now = Instant::now();
+        let mut ua = make_cancel_test_ua();
+        let cid = ua
+            .dial(SipUri::parse("sip:4499@pbx.local").unwrap(), 30000, now)
+            .unwrap();
+        let inv_raw = ua.poll_transmit();
+        let SipMessage::Request(inv_req) = SipMessage::parse(&inv_raw[0]).unwrap() else {
+            panic!("expected INVITE");
+        };
+
+        // RFC 3261 §9.1: hangup before any 1xx must defer CANCEL until a 1xx arrives and keep INVITE alive.
+        ua.hangup(&cid, now + Duration::from_millis(50)).unwrap();
+        assert!(ua.poll_transmit().is_empty());
+
+        let _ = ua.handle_timeout(now + Duration::from_millis(600));
+        let retx = ua.poll_transmit();
+        assert!(
+            retx.iter().any(|p| matches!(
+                SipMessage::parse(p),
+                Ok(SipMessage::Request(r)) if r.method == Method::Invite
+            )),
+            "INVITE must continue retransmitting until 1xx arrives"
+        );
+
+        let r100 = make_resp_from_req(&inv_req, 100, "Trying", None, None);
+        let _ = ua.receive_datagram(&r100.to_bytes(), now + Duration::from_millis(650));
+        let cancel_pkts = ua.poll_transmit();
+        assert!(cancel_pkts.iter().any(|p| matches!(
+            SipMessage::parse(p),
+            Ok(SipMessage::Request(r)) if r.method == Method::Cancel
+        )));
     }
 }
